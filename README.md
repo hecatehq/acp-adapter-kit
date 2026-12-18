@@ -209,6 +209,19 @@ field.
 Keep provider-specific command arguments, model lists, reasoning options, and
 auth guidance in the adapter repositories.
 
+## Go SDK compatibility
+
+The kit uses ACP Go SDK v0.20.0 for protocol constants and wire parity tests.
+`acp.RPCError` is now a kit type, not an alias of `sdk.RequestError`. Its
+JSON fields and `Data any` are unchanged. Return `*acp.RPCError` from kit
+handlers. To pass an error to an SDK handler, use
+`sdk.NewRequestError(err.Code, err.Message, err.Data)`.
+
+For MCP over ACP, use `ServerID` on server declarations and `ServerID` with
+`RequestID` on messages. The older `ID` and `ConnectionID` fields remain
+available for legacy peers. Use one addressing scheme per peer; the kit
+does not translate between them.
+
 ## Verification
 
 Run the kit test suite with:

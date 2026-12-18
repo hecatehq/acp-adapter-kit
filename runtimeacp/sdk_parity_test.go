@@ -127,14 +127,16 @@ func TestForkSessionParamsMatchCoderSDKJSONShape(t *testing.T) {
 func TestMCPMessageParamsMatchCoderSDKJSONShape(t *testing.T) {
 	assertSameJSONShape(t,
 		runtimeacp.MCPMessageParams{
-			ConnectionID: "mcp-conn",
-			Method:       "tools/list",
-			Params:       json.RawMessage(`{"cursor":"next"}`),
+			ServerID:  "mcp-server",
+			RequestID: "mcp-request",
+			Method:    "tools/list",
+			Params:    json.RawMessage(`{"cursor":"next"}`),
 		},
 		sdk.UnstableMessageMcpRequest{
-			ConnectionId: sdk.UnstableMcpConnectionId("mcp-conn"),
-			Method:       "tools/list",
-			Params:       map[string]any{"cursor": "next"},
+			ServerId:  sdk.McpServerAcpId("mcp-server"),
+			RequestId: sdk.UnstableMcpRequestId("mcp-request"),
+			Method:    "tools/list",
+			Params:    map[string]json.RawMessage{"cursor": json.RawMessage(`"next"`)},
 		},
 	)
 }
@@ -142,14 +144,16 @@ func TestMCPMessageParamsMatchCoderSDKJSONShape(t *testing.T) {
 func TestMCPMessageNotificationParamsMatchCoderSDKJSONShape(t *testing.T) {
 	assertSameJSONShape(t,
 		runtimeacp.MCPMessageParams{
-			ConnectionID: "mcp-conn",
-			Method:       "notifications/initialized",
-			Params:       json.RawMessage(`{"ok":true}`),
+			ServerID:  "mcp-server",
+			RequestID: "mcp-request",
+			Method:    "notifications/initialized",
+			Params:    json.RawMessage(`{"ok":true}`),
 		},
 		sdk.UnstableMessageMcpNotification{
-			ConnectionId: sdk.UnstableMcpConnectionId("mcp-conn"),
-			Method:       "notifications/initialized",
-			Params:       map[string]any{"ok": true},
+			ServerId:  sdk.McpServerAcpId("mcp-server"),
+			RequestId: sdk.UnstableMcpRequestId("mcp-request"),
+			Method:    "notifications/initialized",
+			Params:    map[string]json.RawMessage{"ok": json.RawMessage("true")},
 		},
 	)
 }
@@ -157,15 +161,15 @@ func TestMCPMessageNotificationParamsMatchCoderSDKJSONShape(t *testing.T) {
 func TestACPMCPServerMatchesCoderSDKJSONShape(t *testing.T) {
 	assertSameJSONShape(t,
 		runtimeacp.MCPServer{
-			Type: "acp",
-			ID:   "mcp-acp-1",
-			Name: "Hosted MCP",
+			Type:     "acp",
+			ServerID: "mcp-acp-1",
+			Name:     "Hosted MCP",
 		},
 		sdk.McpServer{
 			Acp: &sdk.McpServerAcpInline{
-				Type: "acp",
-				Id:   sdk.McpServerAcpId("mcp-acp-1"),
-				Name: "Hosted MCP",
+				Type:     "acp",
+				ServerId: sdk.McpServerAcpId("mcp-acp-1"),
+				Name:     "Hosted MCP",
 			},
 		},
 	)
