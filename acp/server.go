@@ -16,7 +16,24 @@ const maxMessageBytes = 1024 * 1024
 
 const outboundWriteQueueSize = 16
 
-type RPCError = sdk.RequestError
+// RPCError is the kit's JSON-RPC error contract. Handlers can return native Go
+// values or already encoded json.RawMessage data independently of the SDK's
+// internal error representation.
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+func (e *RPCError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if data, err := json.Marshal(e); err == nil {
+		return string(data)
+	}
+	return fmt.Sprintf("code %d: %s", e.Code, e.Message)
+}
 
 type AdapterInfo struct {
 	Name         string

@@ -10,24 +10,35 @@ import (
 )
 
 func TestRPCErrorUsesCoderSDKShape(t *testing.T) {
-	got, err := json.Marshal(&RPCError{
-		Code:    -32042,
-		Message: "boom",
-		Data:    map[string]any{"reason": "test"},
-	})
-	if err != nil {
-		t.Fatalf("marshal local RPCError: %v", err)
+	for _, data := range []any{
+		nil,
+		"denied",
+		map[string]any{"reason": "test"},
+		json.RawMessage(`{"id":9007199254740993}`),
+	} {
+		local := &RPCError{Code: -32042, Message: "boom", Data: data}
+		got, err := json.Marshal(local)
+		if err != nil {
+			t.Fatalf("marshal local RPCError: %v", err)
+		}
+		want, err := json.Marshal(sdk.NewRequestError(-32042, "boom", data))
+		if err != nil {
+			t.Fatalf("marshal sdk RequestError: %v", err)
+		}
+		if string(got) != string(want) || local.Error() != string(want) {
+			t.Fatalf("RPCError JSON = %s, text = %s, want %s", got, local, want)
+		}
 	}
-	want, err := json.Marshal(&sdk.RequestError{
-		Code:    -32042,
-		Message: "boom",
-		Data:    map[string]any{"reason": "test"},
-	})
-	if err != nil {
-		t.Fatalf("marshal sdk RequestError: %v", err)
+}
+
+func TestRPCErrorTextFallback(t *testing.T) {
+	var absent *RPCError
+	if got := absent.Error(); got != "<nil>" {
+		t.Fatalf("nil error = %q", got)
 	}
-	if string(got) != string(want) {
-		t.Fatalf("RPCError JSON = %s, want %s", got, want)
+	invalid := &RPCError{Code: -32042, Message: "boom", Data: json.RawMessage("not json")}
+	if got := invalid.Error(); got != "code -32042: boom" {
+		t.Fatalf("invalid data fallback = %q", got)
 	}
 }
 
