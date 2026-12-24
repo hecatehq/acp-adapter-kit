@@ -10,6 +10,22 @@ import (
 	"github.com/hecatehq/acp-adapter-kit/runtimeacp"
 )
 
+func TestMCPAddressingRoundTrip(t *testing.T) {
+	for _, wire := range []string{
+		`{"connectionId":"conn","method":"tools/list"}`,
+		`{"serverId":"server","requestId":"req","method":"tools/list"}`,
+	} {
+		var params runtimeacp.MCPMessageParams
+		if err := json.Unmarshal([]byte(wire), &params); err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(params)
+		if err != nil || string(got) != wire {
+			t.Fatalf("MCP address changed: got %s, error %v, want %s", got, err, wire)
+		}
+	}
+}
+
 func TestMCPMessageReturnsRawRuntimeResult(t *testing.T) {
 	client := &recordingACPClient{result: json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)}
 
