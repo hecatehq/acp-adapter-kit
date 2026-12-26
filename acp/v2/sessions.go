@@ -78,6 +78,7 @@ type sessionConnection struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	notify           func(any) error
+	request          func(context.Context, string, any) (json.RawMessage, *acp.RPCError, error)
 }
 
 type managedSession struct {
@@ -86,7 +87,8 @@ type managedSession struct {
 	owner     *sessionConnection
 	closing   bool
 	closeDone chan struct{}
-	messages  []messageSnapshot
+	history   []historyEntry
+	tools     map[string]*toolSnapshot
 	keys      map[string]string
 	state     foregroundState
 	batch     *promptBatch
@@ -133,6 +135,7 @@ func (c *sessionConnection) bind(ctx *acp.MethodContext) bool {
 	if c.ctx == nil {
 		c.ctx, c.cancel = context.WithCancel(ctx.ConnectionContext())
 		c.notify = func(params any) error { return ctx.Notify("session/update", params) }
+		c.request = ctx.RequestContext
 	}
 	return c.ctx.Err() == nil
 }
@@ -334,8 +337,8 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 		return nil, requestCancelled()
 	}
 	if replay {
-		for _, message := range session.messages {
-			if err := session.sendLocked(message.replaySnapshot()); err != nil {
+		for _, entry := range session.history {
+			if err := entry.replayLocked(session); err != nil {
 				return nil, syncFailure()
 			}
 		}

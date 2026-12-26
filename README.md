@@ -326,15 +326,49 @@ for cleanup and prevents subsequent updates to that connection's closed
 session. Connection shutdown also cancels and drains accepted work.
 
 Resume supports no replay or `replayFrom: {"type":"start"}`. Full replay sends
-retained message snapshots, exactly one `replay_complete`, and current state
+retained message and tool snapshots, exactly one `replay_complete`, and current state
 before the response. Live updates and replay are serialized per session.
 One connection can own a session at a time; close or disconnect permits a
 different connection to resume it.
 
 Retention is in memory for the manager's lifetime. Provider execution, durable
-persistence, MCP integration, tool/terminal entities, and optional session
+persistence, MCP integration, terminal entities, and optional session
 features are separate integration layers. The foreground handler must apply
 the host's execution and workspace policies when it performs work.
+
+### V2 tools and permissions
+
+`Turn.ToolCall` emits v2 upserts using SDK `PatchSet` and `PatchNull` values.
+Unset patches preserve fields, null resets defaults, and values replace fields;
+`_meta` merges top-level keys, with null deleting a key. `Turn.ToolContent`
+appends one item, creating a default tool when first seen. Content snapshots
+retain v2 structured diffs and opaque future variants for replay. Tool IDs belong
+to one invocation and cannot be reused by later invocations. Final statuses
+cannot change; handlers must explicitly report successful tools as `completed`.
+Unfinished tools become `failed` when the handler returns, or `cancelled` when
+foreground work is cancelled, before idle is emitted.
+
+`Turn.RequestPermission` accepts a title, optional description, explicit options,
+and either a typed tool-call patch or an opaque command/future subject. A tool
+subject updates the retained tool before the request. The returned decision
+approves only a selected, offered `allow_once` or `allow_always` kind. Reject,
+unknown, malformed, and cancelled outcomes deny; transport and RPC errors return
+an error and never approve. Callers must check both the error and `Allowed` before
+performing the operation. Callers offering `*_always` own remembering the
+choice and its scope; the manager does not automatically grant future requests.
+
+Pending foreground permission waits report `requires_action`; all must settle
+before automatic `running` resumes. A manual `requires_action` remains until
+`Turn.SetState("running")`. Cancellation, close, and handler return cancel and
+drain pending requests without waiting for client replies. Late responses cannot
+authorize ended work. Permission requests are never replayed. Full tool replay
+resets metadata before restoring it, preventing deleted keys from surviving on
+clients with older snapshots.
+
+This layer supports foreground tools. It does not advertise per-tool cancel
+controls or manage listed background work or display-terminal lifecycles.
+Callers emitting session or terminal references must establish those referenced
+entities with the client first.
 
 ## Verification
 
