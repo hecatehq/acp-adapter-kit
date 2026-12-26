@@ -64,6 +64,7 @@ type AuthMethod struct {
 }
 
 type Server struct {
+	protocols         map[uint16]ProtocolFactory
 	info              AdapterInfo
 	initialize        any
 	initializeHandler InitializeHandler
@@ -238,6 +239,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 	scanner.Buffer(make([]byte, 0, 64*1024), maxMessageBytes)
 	conn := &connection{
 		scanner:          scanner,
+		protocolRouting:  s.protocols != nil,
 		encoder:          json.NewEncoder(output),
 		bestEffortWrites: make(chan any, outboundWriteQueueSize),
 		pending:          map[string]chan clientResponse{},
@@ -267,7 +269,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 				return
 			}
 			ctx, finish := conn.beginInboundRequest(req.ID)
-			sendHandlerErr(conn.write(s.handle(ctx, req)))
+			sendHandlerErr(conn.write(req.server.handle(ctx, req)))
 			finish()
 		}
 	}()
@@ -277,7 +279,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		go func() {
 			defer concurrent.Done()
 			ctx, finish := conn.beginInboundRequest(req.ID)
-			sendHandlerErr(conn.write(s.handle(ctx, req)))
+			sendHandlerErr(conn.write(req.server.handle(ctx, req)))
 			finish()
 		}()
 	}
@@ -297,6 +299,11 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		return waitForHandlers()
 	}
 
+	var routing *protocolConnection
+	if s.protocols != nil {
+		routing = &protocolConnection{factories: s.protocols}
+	}
+	selected := s
 	for {
 		msg, ok, err := conn.readMessage()
 		if err != nil {
@@ -314,19 +321,53 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		if !ok {
 			break
 		}
-		if msg.ID != nil && msg.Method == "" {
+		if routing != nil {
+			if rpcErr := routing.validateEnvelope(&msg); rpcErr != nil {
+				if err := conn.write(response{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr}); err != nil {
+					_ = shutdown(err)
+					return err
+				}
+				continue
+			}
+		}
+		if msg.ID != nil && msg.Method == "" && (routing == nil || !msg.methodPresent) {
 			conn.deliverResponse(msg)
 			continue
 		}
-		if msg.Method == "" {
+		if msg.Method == "" && (routing == nil || !msg.methodPresent) {
 			continue
+		}
+		if routing != nil {
+			if msg.ID != nil && msg.Method == "initialize" {
+				req := request{JSONRPC: msg.JSONRPC, ID: msg.ID, Method: msg.Method, Params: msg.Params}
+				if err := conn.write(routing.initialize(req)); err != nil {
+					_ = shutdown(err)
+					return err
+				}
+				if routing.selected != nil {
+					selected = routing.selected
+				}
+				continue
+			}
+			if routing.selected == nil {
+				if msg.ID != nil {
+					if err := conn.write(errorResponse(msg.ID, -32600, "Invalid request", "connection is not initialized")); err != nil {
+						_ = shutdown(err)
+						return err
+					}
+				}
+				continue
+			}
+			if msg.ID != nil {
+				routing.used = true
+			}
 		}
 		if msg.ID == nil && msg.Method == "$/cancel_request" {
 			conn.cancelInboundRequest(msg.Params)
 			continue
 		}
 		if msg.ID == nil {
-			if handler := s.notifications[msg.Method]; handler != nil {
+			if handler := selected.notifications[msg.Method]; handler != nil {
 				if err := handler(msg.Params); err != nil {
 					_ = shutdown(err)
 					return err
@@ -335,13 +376,17 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 			continue
 		}
 		req := request{
+			server:  selected,
 			JSONRPC: msg.JSONRPC,
 			ID:      msg.ID,
 			Method:  msg.Method,
 			Params:  msg.Params,
 		}
+		if routing != nil {
+			req.protocolVersion = routing.version
+		}
 		conn.queueInboundRequest(req.ID)
-		if s.concurrent[msg.Method] {
+		if selected.concurrent[msg.Method] {
 			runConcurrent(req)
 			continue
 		}
@@ -358,6 +403,18 @@ func (s *Server) handle(ctx *MethodContext, req request) response {
 		return errorResponse(req.ID, -32600, "invalid request", "jsonrpc must be 2.0")
 	}
 
+	if req.Method != "initialize" {
+		if handler := s.methods[req.Method]; handler != nil {
+			result, rpcErr := handler(ctx, req.Params)
+			if rpcErr != nil {
+				return response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}
+			}
+			return resultResponse(req.ID, result)
+		}
+		if req.protocolVersion >= 2 {
+			return errorResponse(req.ID, -32601, "method not found", req.Method)
+		}
+	}
 	switch req.Method {
 	case "initialize":
 		if s.initializeHandler != nil {
@@ -420,40 +477,30 @@ func (s *Server) handle(ctx *MethodContext, req request) response {
 		"session/cancel",
 		"session/close",
 		"session/delete":
-		if handler := s.methods[req.Method]; handler != nil {
-			result, rpcErr := handler(ctx, req.Params)
-			if rpcErr != nil {
-				return response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}
-			}
-			return resultResponse(req.ID, result)
-		}
 		return errorResponse(req.ID, -32004, "not implemented", fmt.Sprintf("%s is not implemented in this scaffold", req.Method))
 	default:
-		if handler := s.methods[req.Method]; handler != nil {
-			result, rpcErr := handler(ctx, req.Params)
-			if rpcErr != nil {
-				return response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}
-			}
-			return resultResponse(req.ID, result)
-		}
 		return errorResponse(req.ID, -32601, "method not found", req.Method)
 	}
 }
 
 type request struct {
-	JSONRPC string           `json:"jsonrpc,omitempty"`
-	ID      *json.RawMessage `json:"id,omitempty"`
-	Method  string           `json:"method"`
-	Params  json.RawMessage  `json:"params,omitempty"`
+	protocolVersion uint16
+	server          *Server
+	JSONRPC         string           `json:"jsonrpc,omitempty"`
+	ID              *json.RawMessage `json:"id,omitempty"`
+	Method          string           `json:"method"`
+	Params          json.RawMessage  `json:"params,omitempty"`
 }
 
 type message struct {
-	JSONRPC string           `json:"jsonrpc,omitempty"`
-	ID      *json.RawMessage `json:"id,omitempty"`
-	Method  string           `json:"method,omitempty"`
-	Params  json.RawMessage  `json:"params,omitempty"`
-	Result  json.RawMessage  `json:"result,omitempty"`
-	Error   *RPCError        `json:"error,omitempty"`
+	methodPresent bool
+	raw           json.RawMessage
+	JSONRPC       string           `json:"jsonrpc,omitempty"`
+	ID            *json.RawMessage `json:"id,omitempty"`
+	Method        string           `json:"method,omitempty"`
+	Params        json.RawMessage  `json:"params,omitempty"`
+	Result        json.RawMessage  `json:"result,omitempty"`
+	Error         *RPCError        `json:"error,omitempty"`
 }
 
 type serverNotification struct {
@@ -566,6 +613,7 @@ func sessionCapabilitiesFromInfo(info AdapterInfo) *sessionCapabilities {
 }
 
 type connection struct {
+	protocolRouting  bool
 	scanner          *bufio.Scanner
 	encoder          *json.Encoder
 	writeMu          sync.Mutex
@@ -644,6 +692,13 @@ func (c *connection) readMessage() (message, bool, error) {
 		line := c.scanner.Bytes()
 		if len(line) == 0 {
 			continue
+		}
+		if c.protocolRouting {
+			var raw json.RawMessage
+			if err := json.Unmarshal(line, &raw); err != nil {
+				return message{}, false, parseMessageError{Err: err}
+			}
+			return message{raw: raw}, true, nil
 		}
 		var msg message
 		if err := json.Unmarshal(line, &msg); err != nil {

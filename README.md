@@ -236,10 +236,50 @@ Call it before validating the selected version's identity and capability fields.
 Only list versions whose handlers the endpoint implements. Bind the selected
 version to the connection before dispatching session methods.
 
-This is the first negotiation building block. The kit's existing servers and
-runtime bridge continue serving v1. A v2 implementation still needs its own
-initialization shapes, required session methods, prompt acceptance and state
-lifecycle, entity patches, replay, and cancellation behavior.
+### Connection routing and v2 initialization
+
+`acp.NewProtocolRouter` binds a version-specific implementation to each
+connection. Factories create isolated implementations for initial and repeated
+initialization. A failed repeat preserves the previous successful selection.
+The connection accepts repeated initialization until its first other request.
+
+`acp/v2.NewImplementation` supplies v2's `info`, `capabilities`, and
+`authMethods` initialization shapes. It validates required client identity for
+v2 requests and ignores fields it cannot parse from newer protocol versions.
+Capability and metadata objects preserve opaque extension values. Handlers own
+the interpretation of capability support markers.
+
+For an initialization-only endpoint:
+
+```go
+router := acp.NewProtocolRouter(map[uint16]acp.ProtocolFactory{
+    1: func() *acp.Server {
+        return acp.NewServer(acp.AdapterInfo{Name: "example", Version: "dev"})
+    },
+    2: func() *acp.Server {
+        return v2.NewImplementation(v2.Implementation{
+            Name: "example", Version: "dev",
+        }, nil)
+    },
+})
+err := router.Serve(os.Stdin, os.Stdout)
+```
+
+The example imports `github.com/hecatehq/acp-adapter-kit/acp` and
+`github.com/hecatehq/acp-adapter-kit/acp/v2`. Add methods and notifications with
+the existing `acp.WithMethod`, `acp.WithConcurrentMethod`, and
+`acp.WithNotification` options on the selected implementation.
+Initialization advertises only the capabilities returned by its typed handler.
+A non-empty `authMethods` requires both `auth/login` and `auth/logout`.
+
+The router rejects requests and ignores notifications before initialization.
+Subsequent v2 requests dispatch only explicitly registered methods. Ordered
+method queues, concurrent cancellation, outbound request IDs, and the 1 MiB
+message cap run through the native transport.
+
+V2 session setup, prompt acceptance and foreground state, replay, entity patches,
+and session cancellation remain separate implementation slices. Add those
+handlers before advertising their session capabilities.
 
 ## Verification
 
