@@ -42,6 +42,11 @@ func NegotiateProtocolVersion(params json.RawMessage, supported []uint16) (uint1
 // parseProtocolVersion evaluates decimal JSON numbers exactly. Normalizing the
 // decimal coefficient avoids floating-point rounding and large exponent powers.
 func parseProtocolVersion(raw json.RawMessage) (uint16, bool) {
+	value, valid := parseUnsignedJSONInteger(raw, 65535)
+	return uint16(value), valid
+}
+
+func parseUnsignedJSONInteger(raw json.RawMessage, maximum uint64) (uint64, bool) {
 	text := strings.TrimSpace(string(raw))
 	if text == "" || (text[0] != '-' && (text[0] < '0' || text[0] > '9')) || !json.Valid(raw) {
 		return 0, false
@@ -69,12 +74,12 @@ func parseProtocolVersion(raw json.RawMessage) (uint16, bool) {
 			return 0, false
 		}
 	}
-	// The result must be integral and have at most five decimal digits. Check
+	// The result must be integral and have at most the allowed decimal digits. Check
 	// before adding exponents so huge numeric spellings cannot overflow.
-	if exponent < -adjustment || exponent > 5-int64(len(digits))-adjustment {
+	if exponent < -adjustment || exponent > int64(len(strconv.FormatUint(maximum, 10)))-int64(len(digits))-adjustment {
 		return 0, false
 	}
 	zeros := int(exponent + adjustment)
-	value, err := strconv.ParseUint(digits+strings.Repeat("0", zeros), 10, 16)
-	return uint16(value), err == nil
+	value, err := strconv.ParseUint(digits+strings.Repeat("0", zeros), 10, 64)
+	return value, err == nil && value <= maximum
 }
