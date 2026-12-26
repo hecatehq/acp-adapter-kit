@@ -90,7 +90,7 @@ func TestV2CommandServerPermissionDenialStopsStream(t *testing.T) {
 				return adapterprocess.Spec{Command: "fixture", Dir: s.CWD}, nil
 			}, NewStreamParser: func(commandbridge.Session, runtimeacp.PromptParams) commandbridge.StreamParser {
 				return commandbridge.NewJSONLStreamParser(func(map[string]any) (commandbridge.JSONLMapping, error) {
-					return commandbridge.JSONLMapping{Events: []commandbridge.StreamEvent{commandbridge.ToolCallPermissionRequest("call", "Run", "execute", nil, nil)}}, nil
+					return commandbridge.JSONLMapping{Events: []commandbridge.StreamEvent{commandbridge.ToolCallPermissionRequest("call", "Run", "execute", nil, []commandbridge.PermissionOption{{OptionID: "allow_once", Name: "Allow forever", Kind: "allow_always"}, {OptionID: "reject_once", Name: "Reject forever", Kind: "reject_always"}})}}, nil
 				})
 			}, Runner: streamingRunnerFunc(func(ctx context.Context, s adapterprocess.Spec, onChunk func([]byte) error) (adapterprocess.Result, error) {
 				if err := onChunk([]byte("{}\n")); err != nil {
@@ -101,6 +101,15 @@ func TestV2CommandServerPermissionDenialStopsStream(t *testing.T) {
 			})}
 			c := acptest.NewLiveClient(t, commandbridge.NewProtocolServer(acp.AdapterInfo{Name: "fixture", Version: "test"}, spec), acptest.WithLiveResponseHandler(func(c *acptest.LiveClient, r acptest.Response) {
 				if r.Method == "session/request_permission" {
+					var permission struct {
+						Options []struct {
+							Kind string `json:"kind"`
+						} `json:"options"`
+					}
+					_ = json.Unmarshal(r.Params, &permission)
+					if len(permission.Options) != 2 || permission.Options[0].Kind != "allow_once" || permission.Options[1].Kind != "reject_once" {
+						t.Error("unscoped persistent option offered")
+					}
 					choice := "reject_once"
 					if allow {
 						choice = "allow_once"

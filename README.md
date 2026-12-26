@@ -395,7 +395,9 @@ support this flag.
 V2 reuses fixed process runners, provider parsers, prompt resource staging,
 identity verification, redaction, and transcript limits. Provider-native IDs
 come from the spec's ID factory and remain distinct from opaque ACP IDs.
-Tool IDs are scoped to each insertion. Permission rejection stops the stream;
+Tool IDs are scoped to each insertion. Provider permission choices are limited
+to one operation because stream events do not define a remembered scope.
+Permission rejection stops the stream;
 foreground cancellation drains the provider before idle. Legacy parser diffs
 become v2 structured changes, retaining original data in opaque metadata.
 

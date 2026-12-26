@@ -195,6 +195,16 @@ func emitV2StreamEvents(ctx context.Context, turn *v2.Turn, prefix string, event
 			call := v2.ToolCallUpdate{ToolCallID: prefix + "/tool/" + req.ToolCallID, Title: sdk.PatchSet(req.Title), Kind: sdk.PatchSet(req.Kind), RawInput: sdk.PatchSet(json.RawMessage(raw))}
 			options := []v2.PermissionOption{}
 			for _, option := range normalizePermissionOptions(req.Options) {
+				// Provider stream events do not define a remembered-decision
+				// scope. Offer honest one-operation choices until they do.
+				switch option.Kind {
+				case "allow_always":
+					option.Kind = "allow_once"
+					option.Name = "Allow once"
+				case "reject_always":
+					option.Kind = "reject_once"
+					option.Name = "Reject once"
+				}
 				options = append(options, v2.PermissionOption{OptionID: option.OptionID, Name: option.Name, Kind: option.Kind})
 			}
 			decision, err := turn.RequestPermission(v2.PermissionRequest{Title: req.Title, ToolCall: &call, Options: options})
