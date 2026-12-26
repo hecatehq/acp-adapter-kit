@@ -277,9 +277,64 @@ Subsequent v2 requests dispatch only explicitly registered methods. Ordered
 method queues, concurrent cancellation, outbound request IDs, and the 1 MiB
 message cap run through the native transport.
 
-V2 session setup, prompt acceptance and foreground state, replay, entity patches,
-and session cancellation remain separate implementation slices. Add those
-handlers before advertising their session capabilities.
+### V2 sessions and foreground work
+
+`v2.NewSessionManager` provides the baseline `session/new`, `session/list`,
+`session/resume`, `session/close`, `session/prompt`, and `session/cancel` APIs.
+Create the manager outside the connection factory so sessions survive
+reconnects within the process:
+
+```go
+sessions, err := v2.NewSessionManager(func(ctx context.Context, prompt v2.Prompt, turn *v2.Turn) (string, *acp.RPCError) {
+    if err := ctx.Err(); err != nil {
+        return "", nil
+    }
+    if err := turn.Text("Accepted your message."); err != nil {
+        return "", &acp.RPCError{Code: -32603, Message: "Unable to deliver output"}
+    }
+    return "end_turn", nil
+})
+if err != nil {
+    return err
+}
+router := acp.NewProtocolRouter(map[uint16]acp.ProtocolFactory{
+    2: func() *acp.Server {
+        return sessions.NewImplementation(v2.Implementation{Name: "example", Version: "dev"})
+    },
+})
+return router.Serve(os.Stdin, os.Stdout)
+```
+
+The example imports `context`, `os`, `acp`, and `acp/v2`.
+The manager accepts baseline text and resource-link inputs. Session setup
+validates absolute working directories and rejects unadvertised MCP transports
+and system prompts. Valid initial values for unknown config options are ignored.
+
+A successful prompt response reports insertion with a stable `messageId`.
+Foreground completion is a separate idle `state_update`. Foreground processing of inserted inputs is sequential. Insertion keys are private,
+session-scoped, and retained with their messages. Retries return the original
+insertion ID. A prompt cancelled before insertion leaves its key available for retry.
+
+Handlers must honor their context and finish owned work before returning.
+`Turn.Text` emits agent-message chunks with a stable ID;
+`Turn.SetState` reports `running` or `requires_action`.
+The manager emits idle only after foreground work and cleanup finish.
+Cancellation fences prompts at receipt time, cancels existing foreground work,
+and accepts later submissions immediately. Their work starts after the
+cancelled idle boundary. Close waits
+for cleanup and prevents subsequent updates to that connection's closed
+session. Connection shutdown also cancels and drains accepted work.
+
+Resume supports no replay or `replayFrom: {"type":"start"}`. Full replay sends
+retained message snapshots, exactly one `replay_complete`, and current state
+before the response. Live updates and replay are serialized per session.
+One connection can own a session at a time; close or disconnect permits a
+different connection to resume it.
+
+Retention is in memory for the manager's lifetime. Provider execution, durable
+persistence, MCP integration, tool/terminal entities, and optional session
+features are separate integration layers. The foreground handler must apply
+the host's execution and workspace policies when it performs work.
 
 ## Verification
 

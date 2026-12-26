@@ -47,6 +47,12 @@ func (p *protocolConnection) initialize(req request) response {
 	if candidate == nil || candidate.protocols != nil {
 		return errorResponse(req.ID, -32603, "Internal error", "protocol factory must return a version-specific server")
 	}
+	accepted := false
+	defer func() {
+		if !accepted && candidate != p.selected {
+			candidate.cleanupConnection()
+		}
+	}()
 	reply := candidate.handle(nil, req)
 	if reply.Error != nil {
 		return reply
@@ -63,6 +69,10 @@ func (p *protocolConnection) initialize(req request) response {
 	if !valid || actual != version {
 		return errorResponse(req.ID, -32603, "Internal error", "initialize response selected an unexpected protocol version")
 	}
+	if p.selected != nil && p.selected != candidate {
+		p.selected.cleanupConnection()
+	}
+	accepted = true
 	p.selected = candidate
 	p.version = version
 	return reply
