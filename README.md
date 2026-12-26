@@ -222,6 +222,25 @@ For MCP over ACP, use `ServerID` on server declarations and `ServerID` with
 available for legacy peers. Use one addressing scheme per peer; the kit
 does not translate between them.
 
+## Experimental ACP v2 foundation
+
+The kit provides `acp.NegotiateProtocolVersion` for initialization handlers
+preparing explicit version-specific implementations. It selects the highest
+implemented version at or below the requested version and returns ACP error
+`-32022` with `requested` and `supported` data when none exists. Malformed
+or missing versions return `-32602`.
+
+The helper follows the initialization contract in
+[ACP v2 beta.9](https://github.com/agentclientprotocol/agent-client-protocol/tree/schema-v2.0.0-beta.9/docs/protocol/v2).
+Call it before validating the selected version's identity and capability fields.
+Only list versions whose handlers the endpoint implements. Bind the selected
+version to the connection before dispatching session methods.
+
+This is the first negotiation building block. The kit's existing servers and
+runtime bridge continue serving v1. A v2 implementation still needs its own
+initialization shapes, required session methods, prompt acceptance and state
+lifecycle, entity patches, replay, and cancellation behavior.
+
 ## Verification
 
 Run the kit test suite with:
