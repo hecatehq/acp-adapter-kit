@@ -53,6 +53,7 @@ func Run(args []string, spec Spec) int {
 func NewRootCommand(spec Spec) *cobra.Command {
 	stdout := writerOrDiscard(spec.Stdout)
 	stderr := writerOrDiscard(spec.Stderr)
+	var experimentalV2 bool
 	var runtimeBinary string
 	var runtimeWorkDir string
 	var runtimeArgs []string
@@ -66,6 +67,12 @@ func NewRootCommand(spec Spec) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 0 {
 				return fmt.Errorf("unknown argument: %s", args[0])
+			}
+			if experimentalV2 {
+				if runtimeBinary != "" || spec.Command == nil {
+					return fmt.Errorf("experimental ACP v2 requires the built-in command bridge")
+				}
+				return commandbridge.NewProtocolServer(spec.Info, *spec.Command).Serve(spec.Stdin, stdout)
 			}
 			info := spec.Info
 			var opts []acp.Option
@@ -107,6 +114,7 @@ func NewRootCommand(spec Spec) *cobra.Command {
 	cmd.SetIn(spec.Stdin)
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
+	cmd.Flags().BoolVar(&experimentalV2, "experimental-acp-v2", false, "Enable experimental ACP v2 negotiation for the built-in command bridge")
 	cmd.Flags().StringVar(&runtimeBinary, "runtime-binary", "", "runtime executable to launch instead of scaffold handlers")
 	cmd.Flags().StringVar(&runtimeWorkDir, "runtime-workdir", "", "absolute working directory for the runtime process")
 	cmd.Flags().StringArrayVar(&runtimeArgs, "runtime-arg", nil, "argument to pass to the runtime process; repeat to pass multiple arguments")

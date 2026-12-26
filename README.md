@@ -384,3 +384,22 @@ CI runs the complete suite natively on macOS and Windows as well as the Linux
 formatting, vet, test, and race jobs. This exercises Darwin ACL removal and
 readback plus Windows DACL, reparse-point, and exact-handle cleanup behavior on
 their native platforms.
+
+### Experimental command-backed v2 integration
+
+`commandbridge.NewProtocolServer(info, spec)` serves stable v1 and experimental
+v2 through per-connection negotiation. The command CLI opts in with
+`--experimental-acp-v2`; the default remains v1. Runtime-proxy mode does not
+support this flag.
+
+V2 reuses fixed process runners, provider parsers, prompt resource staging,
+identity verification, redaction, and transcript limits. Provider-native IDs
+come from the spec's ID factory and remain distinct from opaque ACP IDs.
+Tool IDs are scoped to each insertion. Permission rejection stops the stream;
+foreground cancellation drains the provider before idle. Legacy parser diffs
+become v2 structured changes, retaining original data in opaque metadata.
+
+This path advertises baseline in-memory sessions only. MCP setup, configurable
+session controls, command discovery, usage and thought projections, durable
+adoption across process restarts, and per-tool/background/terminal controls
+are not advertised. Existing provider execution defaults remain in the adapter.
