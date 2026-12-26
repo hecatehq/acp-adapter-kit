@@ -19,10 +19,24 @@ import (
 // implemented by SessionManager. The v2 manager is shared for in-memory resume.
 func NewProtocolServer(info acp.AdapterInfo, spec Spec) *acp.Server {
 	bridge := New(spec)
-	manager, _ := v2.NewSessionManager(bridge.runV2Prompt)
+	config := []v2.ConfigOption{}
+	for _, option := range spec.Options {
+		current, _ := json.Marshal(option.DefaultValue)
+		choices := []v2.ConfigValue{}
+		for _, choice := range option.Options {
+			choices = append(choices, v2.ConfigValue{Value: choice.Value, Name: choice.Name, Description: choice.Description})
+		}
+		config = append(config, v2.ConfigOption{ConfigID: option.ID, Name: option.Name, Description: option.Description, Category: option.Category, Type: "select", CurrentValue: current, Options: choices})
+	}
+	manager, managerErr := v2.NewSessionManager(bridge.runV2Prompt, v2.SessionOptions{MCPStdio: true, MCPHTTP: info.Capabilities.MCPHTTP, ConfigOptions: config})
 	return acp.NewProtocolRouter(map[uint16]acp.ProtocolFactory{
 		1: func() *acp.Server { return acp.NewServer(info, New(spec).Options()...) },
 		2: func() *acp.Server {
+			if managerErr != nil {
+				return v2.NewImplementation(v2.Implementation{Name: info.Name, Version: info.Version}, func(v2.InitializeRequest) (v2.InitializeOptions, *acp.RPCError) {
+					return v2.InitializeOptions{}, &acp.RPCError{Code: -32603, Message: "Invalid session configuration"}
+				})
+			}
 			return manager.NewImplementation(v2.Implementation{Name: info.Name, Version: info.Version, Title: &info.Title})
 		},
 	})
@@ -56,6 +70,19 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		}
 		state = &sessionState{Session: Session{ID: nativeID, CWD: prompt.Cwd, Config: defaultConfig(b.spec.Options)}}
 		b.sessions[prompt.SessionID] = state
+	}
+	state.MCPServers = nil
+	for _, server := range prompt.Settings.MCPServers {
+		raw, _ := json.Marshal(server)
+		var converted runtimeacp.MCPServer
+		_ = json.Unmarshal(raw, &converted)
+		state.MCPServers = append(state.MCPServers, converted)
+	}
+	for _, option := range prompt.Settings.ConfigOptions {
+		var value string
+		if json.Unmarshal(option.CurrentValue, &value) == nil {
+			state.Config[option.ConfigID] = value
+		}
 	}
 	snapshot := *state
 	snapshot.Session = cloneSession(state.Session)
@@ -95,15 +122,48 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 	if ctx.Err() != nil {
 		return "", nil
 	}
+	parentCtx := ctx
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	defer func() {
+		if parentCtx.Err() == nil && ctx.Err() != nil && rpcErr == nil {
+			reason = "cancelled"
+		}
+	}()
+	terminalID := prompt.MessageID + "/terminal"
+	if err := turn.StartTerminal(terminalID, "Run agent", command.Dir, stop); err != nil {
+		return "", &acp.RPCError{Code: -32000, Message: "Terminal announcement failed"}
+	}
+	var terminalCode *int64
+	defer func() { _ = turn.ExitTerminal(terminalID, terminalCode, nil) }()
 	wrapper := prompt.MessageID + "/command"
-	if err := turn.ToolCall(v2.ToolCallUpdate{ToolCallID: wrapper, Title: sdk.PatchSet("Run agent"), Kind: sdk.PatchSet("execute"), Status: sdk.PatchSet("in_progress")}); err != nil {
+	if err := turn.ToolCall(v2.ToolCallUpdate{ToolCallID: wrapper, Title: sdk.PatchSet("Run agent"), Kind: sdk.PatchSet("execute"), Status: sdk.PatchSet("in_progress"), Content: sdk.PatchSet([]json.RawMessage{json.RawMessage(fmt.Sprintf(`{"type":"terminal","terminalId":%q}`, terminalID))})}); err != nil {
 		return "", &acp.RPCError{Code: -32000, Message: "Tool update failed"}
 	}
 	parser := b.newStreamParser(snapshot.Session, prepared)
 	var transcript strings.Builder
 	streamRedactor := redactor.Stream()
 	emit := func(events []StreamEvent) error {
-		return emitV2StreamEvents(ctx, turn, prompt.MessageID, redactPromptStreamEvents(events, redactor.RedactFinal))
+		safe := redactPromptStreamEvents(events, redactor.RedactFinal)
+		if err := emitV2StreamEvents(ctx, turn, prompt.MessageID, safe); err != nil {
+			return err
+		}
+		for _, event := range safe {
+			u := event.Update
+			var text string
+			if u["sessionUpdate"] == "agent_message_chunk" {
+				content, _ := u["content"].(map[string]any)
+				text, _ = content["text"].(string)
+			} else if value, ok := u["rawOutput"]; ok {
+				text = stringifyStreamValue(value) + "\n"
+			}
+			if text != "" {
+				if err := turn.TerminalOutput(terminalID, []byte(text)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	onChunk := func(chunk []byte) error {
 		if err := ctx.Err(); err != nil {
@@ -119,6 +179,9 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		transcript.Write(chunk)
 		text := streamRedactor.Push(string(chunk))
 		if text != "" {
+			if err := turn.TerminalOutput(terminalID, []byte(text)); err != nil {
+				return err
+			}
 			return turn.Text(text)
 		}
 		return nil
@@ -130,6 +193,16 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		result, err = b.spec.Runner.Run(ctx, command)
 		if ctx.Err() == nil && err == nil {
 			err = onChunk(result.Stdout)
+		}
+	}
+	if err == nil {
+		code := int64(0)
+		terminalCode = &code
+	} else {
+		var exitErr *adapterprocess.ExitError
+		if errors.As(err, &exitErr) {
+			code := int64(exitErr.Code)
+			terminalCode = &code
 		}
 	}
 	if ctx.Err() != nil {
@@ -145,7 +218,11 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		transcript.WriteString(parser.Transcript())
 	} else if parser == nil && err == nil {
 		if text := streamRedactor.Flush(); text != "" {
-			err = turn.Text(text)
+			if outputErr := turn.TerminalOutput(terminalID, []byte(text)); outputErr != nil {
+				err = outputErr
+			} else {
+				err = turn.Text(text)
+			}
 		}
 	}
 	if err != nil {

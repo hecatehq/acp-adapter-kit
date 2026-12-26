@@ -332,8 +332,8 @@ One connection can own a session at a time; close or disconnect permits a
 different connection to resume it.
 
 Retention is in memory for the manager's lifetime. Provider execution, durable
-persistence, MCP integration, terminal entities, and optional session
-features are separate integration layers. The foreground handler must apply
+persistence and optional session features are separate integration layers.
+MCP forwarding, configuration, and foreground terminals are opt-in manager settings. The foreground handler must apply
 the host's execution and workspace policies when it performs work.
 
 ### V2 tools and permissions
@@ -365,8 +365,8 @@ authorize ended work. Permission requests are never replayed. Full tool replay
 resets metadata before restoring it, preventing deleted keys from surviving on
 clients with older snapshots.
 
-This layer supports foreground tools. It does not advertise per-tool cancel
-controls or manage listed background work or display-terminal lifecycles.
+This layer supports foreground tools and agent-owned display terminals. It does
+not advertise per-tool cancel controls or manage listed background work.
 Callers emitting session or terminal references must establish those referenced
 entities with the client first.
 
@@ -401,7 +401,21 @@ Permission rejection stops the stream;
 foreground cancellation drains the provider before idle. Legacy parser diffs
 become v2 structured changes, retaining original data in opaque metadata.
 
-This path advertises baseline in-memory sessions only. MCP setup, configurable
-session controls, command discovery, usage and thought projections, durable
-adoption across process restarts, and per-tool/background/terminal controls
-are not advertised. Existing provider execution defaults remain in the adapter.
+This path retains in-memory sessions. Command discovery, usage and thought
+projections, durable adoption across process restarts, and per-tool/background
+controls are not advertised. Existing provider execution defaults remain in the adapter.
+
+The experimental command path now advertises stdio MCP (absolute executables),
+HTTP MCP when the adapter supports it, and session options. New/resume responses
+return complete config lists. Initial values are validated before installation;
+unknown or inapplicable initial values are ignored, while invalid explicit
+changes fail without mutation. Changes affect the next provider invocation.
+Resume replaces the entire client-provided MCP set; omission removes it. MCP
+secrets are not included in session history, replay, or list results.
+
+Agent-owned foreground terminals publish bounded byte streams and replayable
+snapshots. The command wrapper's display stream contains rendered output, never
+the provider's raw JSON event protocol. Terminal cancellation stops that provider
+invocation, reports cancelled work, and leaves the session available for later
+inputs. It does not expose a client-side command-execution RPC. Background,
+interactive input/resize, and durable terminal adoption remain out of scope.

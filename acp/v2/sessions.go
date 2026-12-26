@@ -20,6 +20,7 @@ type Prompt struct {
 	Cwd       string
 	MessageID string
 	Content   []json.RawMessage
+	Settings  SessionSettings
 	sequence  uint64
 }
 
@@ -41,13 +42,25 @@ type SessionManager struct {
 	mu       sync.Mutex
 	sessions map[string]*managedSession
 	handler  PromptHandler
+	options  SessionOptions
 }
 
-func NewSessionManager(handler PromptHandler) (*SessionManager, error) {
+func NewSessionManager(handler PromptHandler, settings ...SessionOptions) (*SessionManager, error) {
 	if handler == nil {
 		return nil, errors.New("prompt handler is required")
 	}
-	return &SessionManager{sessions: map[string]*managedSession{}, handler: handler}, nil
+	options := SessionOptions{}
+	if len(settings) > 1 {
+		return nil, errors.New("only one session options value is accepted")
+	}
+	if len(settings) == 1 {
+		options = settings[0]
+	}
+	if err := validateConfig(options.ConfigOptions); err != nil {
+		return nil, err
+	}
+	options.ConfigOptions = cloneSettings(SessionSettings{ConfigOptions: options.ConfigOptions}).ConfigOptions
+	return &SessionManager{sessions: map[string]*managedSession{}, handler: handler, options: options}, nil
 }
 
 // NewImplementation creates connection-local handlers for NewProtocolRouter.
@@ -55,9 +68,27 @@ func NewSessionManager(handler PromptHandler) (*SessionManager, error) {
 func (m *SessionManager) NewImplementation(info Implementation) *acp.Server {
 	connection := &sessionConnection{manager: m, active: map[string]*managedSession{}, cancelledThrough: map[string]uint64{}, batches: map[string]*promptBatch{}}
 	return NewImplementation(info, func(InitializeRequest) (InitializeOptions, *acp.RPCError) {
-		return InitializeOptions{Capabilities: Capabilities{"session": json.RawMessage(`{}`)}}, nil
+		caps := map[string]any{}
+		mcp := map[string]any{}
+		if m.options.MCPStdio {
+			mcp["stdio"] = map[string]any{}
+		}
+		if m.options.MCPHTTP {
+			mcp["http"] = map[string]any{}
+		}
+		if len(mcp) > 0 {
+			caps["mcp"] = mcp
+		}
+		if len(m.options.ConfigOptions) > 0 {
+			caps["options"] = map[string]any{}
+		}
+		raw, _ := json.Marshal(caps)
+		return InitializeOptions{Capabilities: Capabilities{"session": raw}}, nil
 	},
 		acp.WithMethod("session/new", connection.newSession),
+		acp.WithMethod("session/options", connection.sessionOptions),
+		acp.WithMethod("session/set_config_option", connection.setConfig),
+		acp.WithConcurrentMethod("terminal/cancel", connection.cancelTerminal),
 		acp.WithMethod("session/list", connection.listSessions),
 		acp.WithMethod("session/resume", connection.resumeSession),
 		acp.WithMethod("session/close", connection.closeSession),
@@ -89,6 +120,8 @@ type managedSession struct {
 	closeDone chan struct{}
 	history   []historyEntry
 	tools     map[string]*toolSnapshot
+	terminals map[string]*terminalSnapshot
+	settings  SessionSettings
 	keys      map[string]string
 	state     foregroundState
 	batch     *promptBatch
@@ -227,9 +260,14 @@ func (c *sessionConnection) newSession(ctx *acp.MethodContext, raw json.RawMessa
 	if ctx.Context().Err() != nil || !c.bind(ctx) {
 		return nil, requestCancelled()
 	}
+	settings, setupErr := c.manager.setupSettings(fields, SessionSettings{ConfigOptions: c.manager.options.ConfigOptions})
+	if setupErr != nil {
+		return nil, setupErr
+	}
 	session := &managedSession{
-		info: SessionInfo{Cwd: filepath.Clean(cwd), UpdatedAt: time.Now().UTC()},
-		keys: map[string]string{}, state: idleState("", nil),
+		settings: settings,
+		info:     SessionInfo{Cwd: filepath.Clean(cwd), UpdatedAt: time.Now().UTC()},
+		keys:     map[string]string{}, state: idleState("", nil),
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -245,9 +283,7 @@ func (c *sessionConnection) newSession(ctx *acp.MethodContext, raw json.RawMessa
 		return nil, requestCancelled()
 	}
 	c.manager.sessions[session.info.SessionID] = session
-	return struct {
-		SessionID string `json:"sessionId"`
-	}{session.info.SessionID}, nil
+	return map[string]any{"sessionId": session.info.SessionID, "configOptions": nonNilConfig(session.settings.ConfigOptions)}, nil
 }
 
 func (c *sessionConnection) listSessions(_ *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
@@ -333,9 +369,14 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 	if session.closing && session.owner != nil {
 		return nil, unknownSession(id)
 	}
+	settings, setupErr := c.manager.setupSettings(fields, session.settings)
+	if setupErr != nil {
+		return nil, setupErr
+	}
 	if session.owner == nil && !c.attachLocked(session) {
 		return nil, requestCancelled()
 	}
+	session.settings = settings
 	if replay {
 		for _, entry := range session.history {
 			if err := entry.replayLocked(session); err != nil {
@@ -349,7 +390,7 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 	if err := session.sendLocked(session.state); err != nil {
 		return nil, syncFailure()
 	}
-	return struct{}{}, nil
+	return map[string]any{"configOptions": nonNilConfig(session.settings.ConfigOptions)}, nil
 }
 
 func (c *sessionConnection) closeSession(ctx *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
@@ -416,4 +457,11 @@ func (message messageSnapshot) replaySnapshot() messageSnapshot {
 		message.Content = []json.RawMessage{content}
 	}
 	return message
+}
+
+func nonNilConfig(options []ConfigOption) []ConfigOption {
+	if options == nil {
+		return []ConfigOption{}
+	}
+	return options
 }

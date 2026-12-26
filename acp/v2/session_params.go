@@ -65,18 +65,20 @@ func sessionSetupFields(raw json.RawMessage) (map[string]json.RawMessage, *acp.R
 	if !valid || !filepath.IsAbs(cwd) {
 		return nil, invalidParams("cwd must be an absolute path")
 	}
-	if presentValue(fields["mcpServers"]) {
-		var servers []json.RawMessage
-		if json.Unmarshal(fields["mcpServers"], &servers) != nil || len(servers) > 0 {
-			return nil, invalidParams("MCP transports are not supported by this session manager")
-		}
-	}
 	if presentValue(fields["configOptions"]) {
 		var options []json.RawMessage
 		if json.Unmarshal(fields["configOptions"], &options) != nil {
 			return nil, invalidParams("configOptions must be an array")
 		}
+		seen := map[string]bool{}
 		for _, option := range options {
+			var entry map[string]json.RawMessage
+			_ = json.Unmarshal(option, &entry)
+			id, _ := requiredString(entry, "configId")
+			if seen[id] {
+				return nil, invalidParams("duplicate configId")
+			}
+			seen[id] = true
 			if !validInitialConfig(option) {
 				return nil, invalidParams("unsupported or malformed initial config value")
 			}

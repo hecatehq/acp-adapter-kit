@@ -113,15 +113,16 @@ func validPromptContent(raw json.RawMessage) bool {
 // Turn emits output and waiting states for one invocation. Calls after the
 // invocation finishes or its foreground work is cancelled are rejected.
 type Turn struct {
-	ownedTools    []*toolSnapshot
-	session       *managedSession
-	batch         *promptBatch
-	active        bool
-	messageID     string
-	text          *strings.Builder
-	toolOwner     string
-	manualWaiting bool
-	permissions   map[*permissionWait]struct{}
+	ownedTools     []*toolSnapshot
+	ownedTerminals []*terminalSnapshot
+	session        *managedSession
+	batch          *promptBatch
+	active         bool
+	messageID      string
+	text           *strings.Builder
+	toolOwner      string
+	manualWaiting  bool
+	permissions    map[*permissionWait]struct{}
 }
 
 func (turn *Turn) checkLocked() error {
@@ -211,6 +212,7 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 			return
 		}
 		job := batch.queue[0]
+		job.Settings = cloneSettings(session.settings)
 		batch.queue[0] = Prompt{}
 		batch.queue = batch.queue[1:]
 		turn := &Turn{session: session, batch: batch, active: true, toolOwner: newMessageID()}
@@ -229,8 +231,18 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 			<-done
 		}
 		session.mu.Lock()
-		turn.finalizeToolsLocked(batch.ctx.Err() != nil)
+		terminalCancelled := reason == "cancelled" && turn.terminalCancelledLocked()
+		turn.finalizeTerminalsLocked()
+		turn.finalizeToolsLocked(batch.ctx.Err() != nil || terminalCancelled)
 		if batch.ctx.Err() != nil {
+			m.finishBatchLocked(session, batch, "cancelled", nil)
+			session.mu.Unlock()
+			return
+		}
+		if terminalCancelled && rpcErr == nil {
+			// A terminal stop ends this invocation, not other accepted inputs.
+			session.next = append(batch.queue, session.next...)
+			batch.queue = nil
 			m.finishBatchLocked(session, batch, "cancelled", nil)
 			session.mu.Unlock()
 			return

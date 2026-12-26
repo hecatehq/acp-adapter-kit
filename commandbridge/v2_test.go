@@ -181,3 +181,65 @@ func TestV2CommandServerConvertsLegacyDiff(t *testing.T) {
 	c.Request("prompt", "session/prompt", map[string]any{"sessionId": session.ID, "prompt": []any{map[string]any{"type": "text", "text": "hello"}}}, time.Second)
 	waitV2Idle(t, c, session.ID, cwd)
 }
+
+func TestV2ProviderTerminalCancelReportsCancelled(t *testing.T) {
+	started := make(chan struct{})
+	spec := commandbridge.Spec{BuildPrompt: func(s commandbridge.Session, p runtimeacp.PromptParams) (adapterprocess.Spec, error) {
+		return adapterprocess.Spec{Command: "fixture", Dir: s.CWD}, nil
+	}, Runner: commandbridge.RunnerFunc(func(ctx context.Context, s adapterprocess.Spec) (adapterprocess.Result, error) {
+		close(started)
+		<-ctx.Done()
+		return adapterprocess.Result{}, ctx.Err()
+	})}
+	c := acptest.NewLiveClient(t, commandbridge.NewProtocolServer(acp.AdapterInfo{Name: "fixture", Version: "test"}, spec))
+	c.Request("init", "initialize", map[string]any{"protocolVersion": 2, "info": map[string]any{"name": "client", "version": "test"}}, time.Second)
+	cwd := t.TempDir()
+	replies := c.Request("new", "session/new", map[string]any{"cwd": cwd}, time.Second)
+	var session struct {
+		ID string `json:"sessionId"`
+	}
+	replies[len(replies)-1].ResultInto(t, &session)
+	replies = c.Request("prompt", "session/prompt", map[string]any{"sessionId": session.ID, "prompt": []any{map[string]any{"type": "text", "text": "hello"}}}, time.Second)
+	var inserted struct {
+		ID string `json:"messageId"`
+	}
+	replies[len(replies)-1].ResultInto(t, &inserted)
+	<-started
+	c.Request("cancel", "terminal/cancel", map[string]any{"sessionId": session.ID, "terminalId": inserted.ID + "/terminal"}, time.Second)
+	found := false
+	for i := 0; i < 100 && !found; i++ {
+		replies = c.Request("state", "session/resume", map[string]any{"sessionId": session.ID, "cwd": cwd}, time.Second)
+		for _, r := range replies {
+			if r.Method != "session/update" {
+				continue
+			}
+			var p struct {
+				Update struct {
+					State  string `json:"state"`
+					Reason string `json:"stopReason"`
+				} `json:"update"`
+			}
+			_ = json.Unmarshal(r.Params, &p)
+			if p.Update.State == "idle" {
+				if p.Update.Reason != "cancelled" {
+					t.Fatalf("reason=%s", p.Update.Reason)
+				}
+				found = true
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !found {
+		t.Fatal("no cancelled idle")
+	}
+	replies = c.Request("replay", "session/resume", map[string]any{"sessionId": session.ID, "cwd": cwd, "replayFrom": map[string]any{"type": "start"}}, time.Second)
+	found = false
+	for _, r := range replies {
+		if strings.Contains(string(r.Params), `"status":"cancelled"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("wrapper not cancelled")
+	}
+}
