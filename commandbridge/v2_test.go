@@ -108,7 +108,7 @@ func TestV2CommandServerPermissionDenialStopsStream(t *testing.T) {
 					}
 					_ = json.Unmarshal(r.Params, &permission)
 					if len(permission.Options) != 2 || permission.Options[0].Kind != "allow_once" || permission.Options[1].Kind != "reject_once" {
-						t.Error("unscoped persistent option offered")
+						t.Errorf("unscoped persistent option offered: %s", r.Params)
 					}
 					choice := "reject_once"
 					if allow {

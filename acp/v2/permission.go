@@ -156,7 +156,7 @@ func (turn *Turn) RequestPermission(request PermissionRequest) (decision Permiss
 	requestFn := session.owner.request
 	_ = turn.waitingStateLocked()
 	session.mu.Unlock()
-	raw, rpcErr, transportErr := requestFn(waitCtx, "session/request_permission", payload)
+	raw, rpcErr, transportErr := requestFn(waitCtx, "session/request_permission", json.RawMessage(payload))
 	cancel()
 	session.mu.Lock()
 	defer session.mu.Unlock()
