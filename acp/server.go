@@ -64,15 +64,18 @@ type AuthMethod struct {
 }
 
 type Server struct {
-	protocols         map[uint16]ProtocolFactory
-	info              AdapterInfo
-	initialize        any
-	initializeHandler InitializeHandler
-	authMethods       []AuthMethod
-	authLogout        bool
-	methods           map[string]MethodHandler
-	concurrent        map[string]bool
-	notifications     map[string]NotificationHandler
+	protocols              map[uint16]ProtocolFactory
+	info                   AdapterInfo
+	initialize             any
+	initializeHandler      InitializeHandler
+	authMethods            []AuthMethod
+	authLogout             bool
+	methods                map[string]MethodHandler
+	concurrent             map[string]bool
+	notifications          map[string]NotificationHandler
+	sequencedNotifications map[string]SequencedNotificationHandler
+	connectionCleanup      []func()
+	requestReceived        map[string]func(uint64, json.RawMessage)
 }
 
 type Option func(*Server)
@@ -83,9 +86,23 @@ type MethodHandler func(ctx *MethodContext, params json.RawMessage) (any, *RPCEr
 
 type NotificationHandler func(params json.RawMessage) error
 
+// SequencedNotificationHandler runs at receipt time. It must return promptly
+// and must not wait for work dispatched through the ordinary method queue.
+type SequencedNotificationHandler func(sequence uint64, params json.RawMessage) error
+
 type MethodContext struct {
-	conn *connection
-	ctx  context.Context
+	sequence uint64
+	conn     *connection
+	ctx      context.Context
+}
+
+// Sequence is this method's receipt order on the connection. Sequenced
+// notifications share the same ordering, independently of handler scheduling.
+func (c *MethodContext) Sequence() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.sequence
 }
 
 // Context returns the request-scoped context. It is cancelled when the client
@@ -188,6 +205,38 @@ func WithNotification(method string, handler NotificationHandler) Option {
 	}
 }
 
+// WithSequencedNotification handles a notification immediately with its
+// receipt order, allowing cancellation to cover earlier queued requests.
+func WithSequencedNotification(method string, handler SequencedNotificationHandler) Option {
+	return func(s *Server) { s.sequencedNotifications[method] = handler }
+}
+
+// WithRequestReceived observes a non-initialization request before dispatch. The
+// callback must return promptly; it receives a private copy of params. This can
+// fence work before an ordered close request reaches its handler.
+func WithRequestReceived(method string, handler func(uint64, json.RawMessage)) Option {
+	return func(s *Server) { s.requestReceived[method] = handler }
+}
+
+// WithConnectionCleanup registers cleanup when an implementation is retired or
+// its connection ends. At connection end, the lifetime context is cancelled and
+// inbound handlers have drained first. Routed implementations are also retired
+// after failed initialization or replacement, before any session request runs.
+// Cleanup must finish any work that outlived an accepted request.
+func WithConnectionCleanup(handler func()) Option {
+	return func(s *Server) {
+		if handler != nil {
+			s.connectionCleanup = append(s.connectionCleanup, handler)
+		}
+	}
+}
+
+func (s *Server) cleanupConnection() {
+	for _, handler := range s.connectionCleanup {
+		handler()
+	}
+}
+
 func WithInitializeResult(result any) Option {
 	return func(s *Server) {
 		s.initialize = result
@@ -214,10 +263,12 @@ func WithAuthLogout() Option {
 
 func NewServer(info AdapterInfo, opts ...Option) *Server {
 	server := &Server{
-		info:          info,
-		methods:       map[string]MethodHandler{},
-		concurrent:    map[string]bool{},
-		notifications: map[string]NotificationHandler{},
+		info:                   info,
+		methods:                map[string]MethodHandler{},
+		concurrent:             map[string]bool{},
+		notifications:          map[string]NotificationHandler{},
+		sequencedNotifications: map[string]SequencedNotificationHandler{},
+		requestReceived:        map[string]func(uint64, json.RawMessage){},
 	}
 	for _, opt := range opts {
 		opt(server)
@@ -233,8 +284,15 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		return errors.New("output is required")
 	}
 
+	selected := s
 	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
-	defer lifetimeCancel()
+	defer func() {
+		lifetimeCancel()
+		if selected != s {
+			selected.cleanupConnection()
+		}
+		s.cleanupConnection()
+	}()
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxMessageBytes)
 	conn := &connection{
@@ -269,6 +327,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 				return
 			}
 			ctx, finish := conn.beginInboundRequest(req.ID)
+			ctx.sequence = req.sequence
 			sendHandlerErr(conn.write(req.server.handle(ctx, req)))
 			finish()
 		}
@@ -279,6 +338,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		go func() {
 			defer concurrent.Done()
 			ctx, finish := conn.beginInboundRequest(req.ID)
+			ctx.sequence = req.sequence
 			sendHandlerErr(conn.write(req.server.handle(ctx, req)))
 			finish()
 		}()
@@ -303,7 +363,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 	if s.protocols != nil {
 		routing = &protocolConnection{factories: s.protocols}
 	}
-	selected := s
+	var received uint64
 	for {
 		msg, ok, err := conn.readMessage()
 		if err != nil {
@@ -330,6 +390,9 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 				continue
 			}
 		}
+		if msg.Method != "" || msg.methodPresent {
+			received++
+		}
 		if msg.ID != nil && msg.Method == "" && (routing == nil || !msg.methodPresent) {
 			conn.deliverResponse(msg)
 			continue
@@ -340,12 +403,13 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		if routing != nil {
 			if msg.ID != nil && msg.Method == "initialize" {
 				req := request{JSONRPC: msg.JSONRPC, ID: msg.ID, Method: msg.Method, Params: msg.Params}
-				if err := conn.write(routing.initialize(req)); err != nil {
-					_ = shutdown(err)
-					return err
-				}
+				reply := routing.initialize(req)
 				if routing.selected != nil {
 					selected = routing.selected
+				}
+				if err := conn.write(reply); err != nil {
+					_ = shutdown(err)
+					return err
 				}
 				continue
 			}
@@ -367,6 +431,13 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 			continue
 		}
 		if msg.ID == nil {
+			if handler := selected.sequencedNotifications[msg.Method]; handler != nil {
+				if err := handler(received, msg.Params); err != nil {
+					_ = shutdown(err)
+					return err
+				}
+				continue
+			}
 			if handler := selected.notifications[msg.Method]; handler != nil {
 				if err := handler(msg.Params); err != nil {
 					_ = shutdown(err)
@@ -376,14 +447,18 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 			continue
 		}
 		req := request{
-			server:  selected,
-			JSONRPC: msg.JSONRPC,
-			ID:      msg.ID,
-			Method:  msg.Method,
-			Params:  msg.Params,
+			server:   selected,
+			sequence: received,
+			JSONRPC:  msg.JSONRPC,
+			ID:       msg.ID,
+			Method:   msg.Method,
+			Params:   msg.Params,
 		}
 		if routing != nil {
 			req.protocolVersion = routing.version
+		}
+		if observe := selected.requestReceived[msg.Method]; observe != nil {
+			observe(received, append(json.RawMessage(nil), msg.Params...))
 		}
 		conn.queueInboundRequest(req.ID)
 		if selected.concurrent[msg.Method] {
@@ -484,6 +559,7 @@ func (s *Server) handle(ctx *MethodContext, req request) response {
 }
 
 type request struct {
+	sequence        uint64
 	protocolVersion uint16
 	server          *Server
 	JSONRPC         string           `json:"jsonrpc,omitempty"`
