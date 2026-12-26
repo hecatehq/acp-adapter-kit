@@ -1168,9 +1168,7 @@ func findPermissionOption(options []PermissionOption, optionID string) (Permissi
 }
 
 func permissionOptionAllows(option PermissionOption) bool {
-	kind := strings.ToLower(strings.TrimSpace(option.Kind))
-	id := strings.ToLower(strings.TrimSpace(option.OptionID))
-	return strings.HasPrefix(kind, "allow") || strings.HasPrefix(id, "allow")
+	return acp.PermissionKindAllows(option.Kind)
 }
 
 func permissionRequestTitle(req PermissionRequest) string {

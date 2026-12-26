@@ -585,7 +585,10 @@ func TestBridgeRejectsPermissionForStructuredStreamTool(t *testing.T) {
 	}
 }
 
-func newPermissionOutcomeTestBridge() *commandbridge.Bridge {
+func newPermissionOutcomeTestBridge(options ...commandbridge.PermissionOption) *commandbridge.Bridge {
+	if len(options) == 0 {
+		options = []commandbridge.PermissionOption{{OptionID: "allow-session", Name: "Allow for session", Kind: "allow_always"}, {OptionID: "deny-once", Name: "Deny once", Kind: "reject_once"}}
+	}
 	return commandbridge.New(commandbridge.Spec{
 		NewID: func() string { return "session-1" },
 		NewStreamParser: func(commandbridge.Session, runtimeacp.PromptParams) commandbridge.StreamParser {
@@ -593,10 +596,7 @@ func newPermissionOutcomeTestBridge() *commandbridge.Bridge {
 				switch event["type"] {
 				case "permission":
 					return commandbridge.JSONLMapping{Events: []commandbridge.StreamEvent{
-						commandbridge.ToolCallPermissionRequest("tool-1", "Run tests", "execute", map[string]any{"command": "go test ./..."}, []commandbridge.PermissionOption{
-							{OptionID: "allow-session", Name: "Allow for session", Kind: "allow_always"},
-							{OptionID: "deny-once", Name: "Deny once", Kind: "reject_once"},
-						}),
+						commandbridge.ToolCallPermissionRequest("tool-1", "Run tests", "execute", map[string]any{"command": "go test ./..."}, options),
 					}}, nil
 				case "message":
 					return commandbridge.JSONLMapping{
@@ -637,6 +637,7 @@ func TestBridgePermissionOutcomeVariants(t *testing.T) {
 		clientResponse string
 		wantAllowed    bool
 		wantError      string
+		options        []commandbridge.PermissionOption
 	}{
 		{
 			name:           "allow always",
@@ -648,6 +649,21 @@ func TestBridgePermissionOutcomeVariants(t *testing.T) {
 			clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"deny-once"}}}`,
 			wantError:      "permission rejected for Run tests",
 		},
+		{
+			name:           "allow ID cannot override rejection",
+			options:        []commandbridge.PermissionOption{{OptionID: "allow-session", Kind: "reject_once", Name: "Reject"}},
+			clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow-session"}}}`,
+			wantError:      "permission rejected for Run tests",
+		},
+		{
+			name:           "unknown allow kind denies",
+			options:        []commandbridge.PermissionOption{{OptionID: "allow-session", Kind: "allow_custom", Name: "Unknown"}},
+			clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow-session"}}}`,
+			wantError:      "permission rejected for Run tests",
+		},
+		{name: "missing kind cannot infer approval", options: []commandbridge.PermissionOption{{OptionID: "allow_once", Name: "Unknown"}}, clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}`, wantError: "permission rejected for Run tests"},
+		{name: "whitespace kind denies", options: []commandbridge.PermissionOption{{OptionID: "allow-session", Kind: " allow_once", Name: "Unknown"}}, clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow-session"}}}`, wantError: "permission rejected for Run tests"},
+
 		{
 			name:           "cancelled outcome",
 			clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"cancelled"}}}`,
@@ -677,7 +693,7 @@ func TestBridgePermissionOutcomeVariants(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			bridge := newPermissionOutcomeTestBridge()
+			bridge := newPermissionOutcomeTestBridge(tt.options...)
 			client := acptest.NewLiveClient(t, server(bridge), acptest.WithLiveResponseHandler(func(client *acptest.LiveClient, response acptest.Response) {
 				if response.Method == "session/request_permission" {
 					client.Write(json.RawMessage(tt.clientResponse))

@@ -227,12 +227,8 @@ func normalizePermissionOptions(options []PermissionOption) []PermissionOption {
 	for _, option := range options {
 		option.OptionID = strings.TrimSpace(option.OptionID)
 		option.Name = strings.TrimSpace(option.Name)
-		option.Kind = strings.TrimSpace(option.Kind)
 		if option.OptionID == "" {
 			option.OptionID = option.Kind
-		}
-		if option.Kind == "" {
-			option.Kind = option.OptionID
 		}
 		if option.Name == "" {
 			option.Name = option.OptionID
