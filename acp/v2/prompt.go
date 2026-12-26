@@ -63,13 +63,14 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 	messageID := newMessageID()
 	job := Prompt{SessionID: id, Cwd: session.info.Cwd, MessageID: messageID, Content: cloneContent(content), sequence: ctx.Sequence()}
 	// Commit the insertion and its key together before echoing or executing work.
-	session.messages = append(session.messages, messageSnapshot{SessionUpdate: "user_message", MessageID: messageID, Content: cloneContent(content)})
+	message := &messageSnapshot{SessionUpdate: "user_message", MessageID: messageID, Content: cloneContent(content)}
+	session.history = append(session.history, historyEntry{message: message})
 	if key != "" {
 		session.keys[key] = messageID
 	}
 	session.info.UpdatedAt = time.Now().UTC()
 	c.mu.Unlock()
-	_ = session.sendLocked(session.messages[len(session.messages)-1])
+	_ = session.sendLocked(message)
 	switch {
 	case session.batch == nil:
 		c.manager.startBatchLocked(session, []Prompt{job})
@@ -112,11 +113,15 @@ func validPromptContent(raw json.RawMessage) bool {
 // Turn emits output and waiting states for one invocation. Calls after the
 // invocation finishes or its foreground work is cancelled are rejected.
 type Turn struct {
-	session   *managedSession
-	batch     *promptBatch
-	active    bool
-	messageID string
-	text      *strings.Builder
+	ownedTools    []*toolSnapshot
+	session       *managedSession
+	batch         *promptBatch
+	active        bool
+	messageID     string
+	text          *strings.Builder
+	toolOwner     string
+	manualWaiting bool
+	permissions   map[*permissionWait]struct{}
 }
 
 func (turn *Turn) checkLocked() error {
@@ -138,7 +143,7 @@ func (turn *Turn) Text(text string) error {
 	if turn.messageID == "" {
 		turn.messageID = newMessageID()
 		turn.text = &strings.Builder{}
-		session.messages = append(session.messages, messageSnapshot{SessionUpdate: "agent_message", MessageID: turn.messageID, text: turn.text})
+		session.history = append(session.history, historyEntry{message: &messageSnapshot{SessionUpdate: "agent_message", MessageID: turn.messageID, text: turn.text}})
 	}
 	turn.text.WriteString(text)
 	session.info.UpdatedAt = time.Now().UTC()
@@ -161,8 +166,8 @@ func (turn *Turn) SetState(state string) error {
 	if err := turn.checkLocked(); err != nil {
 		return err
 	}
-	session.state = foregroundState{SessionUpdate: "state_update", State: state, Background: []json.RawMessage{}}
-	return session.sendLocked(session.state)
+	turn.manualWaiting = state == "requires_action"
+	return turn.waitingStateLocked()
 }
 
 func (m *SessionManager) startBatchLocked(session *managedSession, jobs []Prompt) {
@@ -208,12 +213,23 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 		job := batch.queue[0]
 		batch.queue[0] = Prompt{}
 		batch.queue = batch.queue[1:]
-		turn := &Turn{session: session, batch: batch, active: true}
+		turn := &Turn{session: session, batch: batch, active: true, toolOwner: newMessageID()}
 		session.mu.Unlock()
 
 		reason, rpcErr := m.invoke(batch.ctx, job, turn)
 		session.mu.Lock()
 		turn.active = false
+		waits := make([]<-chan struct{}, 0, len(turn.permissions))
+		for wait := range turn.permissions {
+			wait.cancel()
+			waits = append(waits, wait.done)
+		}
+		session.mu.Unlock()
+		for _, done := range waits {
+			<-done
+		}
+		session.mu.Lock()
+		turn.finalizeToolsLocked(batch.ctx.Err() != nil)
 		if batch.ctx.Err() != nil {
 			m.finishBatchLocked(session, batch, "cancelled", nil)
 			session.mu.Unlock()
