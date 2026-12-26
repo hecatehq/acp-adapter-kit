@@ -661,6 +661,9 @@ func TestBridgePermissionOutcomeVariants(t *testing.T) {
 			clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow-session"}}}`,
 			wantError:      "permission rejected for Run tests",
 		},
+		{name: "missing kind cannot infer approval", options: []commandbridge.PermissionOption{{OptionID: "allow_once", Name: "Unknown"}}, clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}`, wantError: "permission rejected for Run tests"},
+		{name: "whitespace kind denies", options: []commandbridge.PermissionOption{{OptionID: "allow-session", Kind: " allow_once", Name: "Unknown"}}, clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"selected","optionId":"allow-session"}}}`, wantError: "permission rejected for Run tests"},
+
 		{
 			name:           "cancelled outcome",
 			clientResponse: `{"jsonrpc":"2.0","id":"server-1","result":{"outcome":{"outcome":"cancelled"}}}`,
