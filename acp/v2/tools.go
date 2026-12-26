@@ -39,11 +39,15 @@ type toolSnapshot struct {
 }
 
 type historyEntry struct {
-	message *messageSnapshot
-	tool    *toolSnapshot
+	message  *messageSnapshot
+	tool     *toolSnapshot
+	terminal *terminalSnapshot
 }
 
 func (entry historyEntry) replayLocked(session *managedSession) error {
+	if entry.terminal != nil {
+		return session.sendLocked(entry.terminal.snapshot())
+	}
 	if entry.message != nil {
 		return session.sendLocked(entry.message.replaySnapshot())
 	}
