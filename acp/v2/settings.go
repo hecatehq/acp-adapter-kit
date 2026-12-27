@@ -29,7 +29,14 @@ type ConfigValue struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 }
+type ConfigGroup struct {
+	GroupID string        `json:"groupId"`
+	Name    string        `json:"name"`
+	Options []ConfigValue `json:"options"`
+}
+
 type ConfigOption struct {
+	Groups       []ConfigGroup   `json:"-"`
 	ConfigID     string          `json:"configId"`
 	Name         string          `json:"name"`
 	Description  string          `json:"description,omitempty"`
@@ -38,14 +45,84 @@ type ConfigOption struct {
 	CurrentValue json.RawMessage `json:"currentValue"`
 	Options      []ConfigValue   `json:"options,omitempty"`
 }
+
+// On the wire options is a union of homogeneous flat or grouped arrays.
+type configOptionFields ConfigOption
+
+func (o ConfigOption) MarshalJSON() ([]byte, error) {
+	if len(o.Groups) == 0 {
+		return json.Marshal(configOptionFields(o))
+	}
+	return json.Marshal(struct {
+		configOptionFields
+		Options []ConfigGroup `json:"options"`
+	}{configOptionFields(o), o.Groups})
+}
+func (o *ConfigOption) UnmarshalJSON(raw []byte) error {
+	var fields struct {
+		configOptionFields
+		Options []json.RawMessage `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	*o = ConfigOption(fields.configOptionFields)
+	for _, entry := range fields.Options {
+		if _, ok := decodeObject(entry)["groupId"]; ok {
+			var group ConfigGroup
+			if err := json.Unmarshal(entry, &group); err != nil {
+				return err
+			}
+			o.Groups = append(o.Groups, group)
+		} else {
+			var value ConfigValue
+			if err := json.Unmarshal(entry, &value); err != nil {
+				return err
+			}
+			o.Options = append(o.Options, value)
+		}
+	}
+	if len(o.Groups) > 0 && len(o.Options) > 0 {
+		return errors.New("mixed grouped and flat options")
+	}
+	return nil
+}
+func (o ConfigOption) choices() []ConfigValue {
+	if len(o.Groups) == 0 {
+		return o.Options
+	}
+	var values []ConfigValue
+	for _, group := range o.Groups {
+		values = append(values, group.Options...)
+	}
+	return values
+}
+
+// SystemPrompt contains validated text instructions separate from user content.
+type SystemPrompt struct{ Mode, Text string }
+
 type SessionSettings struct {
-	MCPServers    []MCPServer
-	ConfigOptions []ConfigOption
+	AdditionalDirectories []string
+	SystemPrompt          *SystemPrompt
+	MCPServers            []MCPServer
+	ConfigOptions         []ConfigOption
 }
 type SessionOptions struct {
-	MCPStdio      bool
-	MCPHTTP       bool
-	ConfigOptions []ConfigOption
+	// PrivateAttachments omits attachment bodies and ephemeral file paths from
+	// acknowledgments and retained history without changing the execution input.
+	PrivateAttachments bool
+	// CheckReady runs during initialization, before advertising a session.
+	CheckReady func() *acp.RPCError
+	// OnDelete releases host-owned session metadata after all work has drained.
+	OnDelete                                                  func(string)
+	AdditionalDirectories, SystemPrompt, SystemPromptOverride bool
+	Image, Audio, EmbeddedContext                             bool
+	Commands                                                  []Command
+	DiscoverCommands                                          CommandDiscoverer
+	Auth                                                      *Authentication
+	MCPStdio                                                  bool
+	MCPHTTP                                                   bool
+	ConfigOptions                                             []ConfigOption
 }
 
 func cloneSettings(s SessionSettings) SessionSettings {
@@ -62,18 +139,25 @@ func validateConfig(options []ConfigOption) error {
 		}
 		seen[option.ConfigID] = true
 		if option.Type == "select" {
-			if len(option.Options) == 0 {
+			if (len(option.Options) == 0) == (len(option.Groups) == 0) {
 				return errors.New("select option requires choices")
 			}
+			groups := map[string]bool{}
+			for _, group := range option.Groups {
+				if groups[group.GroupID] || len(group.Options) == 0 {
+					return errors.New("duplicate group or empty choices")
+				}
+				groups[group.GroupID] = true
+			}
 			values := map[string]bool{}
-			for _, v := range option.Options {
+			for _, v := range option.choices() {
 				if values[v.Value] {
 					return errors.New("duplicate select value")
 				}
 				values[v.Value] = true
 			}
 			var current string
-			if json.Unmarshal(option.CurrentValue, &current) != nil || !values[current] {
+			if !presentValue(option.CurrentValue) || json.Unmarshal(option.CurrentValue, &current) != nil || !values[current] {
 				return errors.New("invalid select default")
 			}
 		} else if option.Type == "boolean" {
@@ -89,6 +173,18 @@ func validateConfig(options []ConfigOption) error {
 }
 func (m *SessionManager) setupSettings(fields map[string]json.RawMessage, base SessionSettings) (SessionSettings, *acp.RPCError) {
 	out := cloneSettings(base)
+	dirs, dirErr := m.directories(fields)
+	if dirErr != nil {
+		return out, dirErr
+	}
+	out.AdditionalDirectories = dirs
+	if presentValue(fields["systemPrompt"]) {
+		system, err := m.systemPrompt(fields["systemPrompt"])
+		if err != nil {
+			return out, err
+		}
+		out.SystemPrompt = system
+	}
 	out.MCPServers = nil
 	var entries []json.RawMessage
 	if presentValue(fields["mcpServers"]) {
@@ -108,8 +204,17 @@ func (m *SessionManager) setupSettings(fields map[string]json.RawMessage, base S
 			return out, invalidParams("MCP names must be unique and transports explicit")
 		}
 		names[name] = true
+		// Decode exact keys only. A case variant is an unknown extension and
+		// cannot override the name or transport that passed validation.
+		known := map[string]json.RawMessage{}
+		for _, k := range []string{"name", "type", "command", "args", "env", "url", "headers", "_meta"} {
+			if v, ok := f[k]; ok {
+				known[k] = v
+			}
+		}
+		selected, _ := json.Marshal(known)
 		var server MCPServer
-		if json.Unmarshal(raw, &server) != nil {
+		if json.Unmarshal(selected, &server) != nil {
 			return out, invalidParams("malformed MCP server")
 		}
 		switch kind {
@@ -158,7 +263,7 @@ func (m *SessionManager) setupSettings(fields map[string]json.RawMessage, base S
 			if json.Unmarshal(f[key], &values) != nil {
 				return out, invalidParams("MCP env and headers must be arrays")
 			}
-			for _, rawValue := range values {
+			for index, rawValue := range values {
 				entry, e := requestFields(rawValue, false)
 				if e != nil {
 					return out, invalidParams("malformed MCP name/value")
@@ -167,6 +272,12 @@ func (m *SessionManager) setupSettings(fields map[string]json.RawMessage, base S
 				value, valueOK := requiredString(entry, "value")
 				if !nameOK || !valueOK || strings.ContainsRune(name, 0) || strings.ContainsRune(value, 0) || (key == "headers" && (strings.ContainsAny(name, "\r\n") || strings.ContainsAny(value, "\r\n"))) {
 					return out, invalidParams("malformed MCP name/value")
+				}
+				if kind == "stdio" && key == "env" {
+					server.Env[index] = NameValue{Name: name, Value: value}
+				}
+				if kind == "http" && key == "headers" {
+					server.Headers[index] = NameValue{Name: name, Value: value}
 				}
 			}
 		}
@@ -200,7 +311,7 @@ func validConfigValue(option ConfigOption, kind string, value json.RawMessage) b
 		if !presentValue(value) || json.Unmarshal(value, &v) != nil {
 			return false
 		}
-		for _, choice := range option.Options {
+		for _, choice := range option.choices() {
 			if choice.Value == v {
 				return true
 			}
@@ -213,7 +324,11 @@ func (c *sessionConnection) sessionOptions(_ *acp.MethodContext, raw json.RawMes
 	if e != nil {
 		return nil, e
 	}
-	options := cloneSettings(SessionSettings{ConfigOptions: c.manager.options.ConfigOptions}).ConfigOptions
+	if _, e := c.manager.directories(fields); e != nil {
+		return nil, e
+	}
+	commands := c.manager.options.Commands
+	options := c.manager.options.ConfigOptions
 	if presentValue(fields["sessionId"]) {
 		id, ok := requiredString(fields, "sessionId")
 		if !ok {
@@ -223,18 +338,22 @@ func (c *sessionConnection) sessionOptions(_ *acp.MethodContext, raw json.RawMes
 		if s == nil {
 			return nil, unknownSession(id)
 		}
+		if s.parent != nil {
+			return nil, childRestricted()
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.deleting {
+			return nil, unknownSession(id)
+		}
+		commands = s.commands
 		cwd, _ := requiredString(fields, "cwd")
 		if filepath.Clean(cwd) != s.info.Cwd {
 			return nil, invalidParams("cwd does not match the session")
 		}
 		options = cloneSettings(s.settings).ConfigOptions
 	}
-	if options == nil {
-		options = []ConfigOption{}
-	}
-	return map[string]any{"configOptions": options}, nil
+	return setupResult(options, commands), nil
 }
 func (c *sessionConnection) setConfig(ctx *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
 	fields, e := requestFields(raw, false)
@@ -256,6 +375,9 @@ func (c *sessionConnection) setConfig(ctx *acp.MethodContext, raw json.RawMessag
 	s := c.manager.lookup(id)
 	if s == nil {
 		return nil, unknownSession(id)
+	}
+	if s.parent != nil {
+		return nil, childRestricted()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -279,5 +401,6 @@ func (c *sessionConnection) setConfig(ctx *acp.MethodContext, raw json.RawMessag
 	if err := s.sendLocked(map[string]any{"sessionUpdate": "config_option_update", "configOptions": s.settings.ConfigOptions}); err != nil {
 		return nil, syncFailure()
 	}
-	return map[string]any{"configOptions": s.settings.ConfigOptions}, nil
+	s.refreshCommandsLocked()
+	return map[string]any{"configOptions": cloneSettings(s.settings).ConfigOptions}, nil
 }

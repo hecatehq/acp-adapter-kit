@@ -15,6 +15,7 @@ import (
 const TerminalOutputLimit = 64 * 1024
 
 type terminalSnapshot struct {
+	size          map[string]uint32
 	owner         string
 	id            string
 	command       string
@@ -56,7 +57,23 @@ func (t *terminalSnapshot) snapshot() map[string]any {
 	if t.cancel != nil && t.exit == nil {
 		caps["cancel"] = map[string]any{}
 	}
-	return map[string]any{"sessionUpdate": "terminal_update", "terminalId": t.id, "command": t.command, "cwd": t.cwd, "output": map[string]any{"data": base64.StdEncoding.EncodeToString(t.output)}, "exitStatus": t.exit, "capabilities": caps}
+	return map[string]any{"sessionUpdate": "terminal_update", "terminalId": t.id, "command": t.command, "cwd": t.cwd, "size": t.size, "output": map[string]any{"data": base64.StdEncoding.EncodeToString(t.output)}, "exitStatus": t.exit, "capabilities": caps}
+}
+
+// TerminalSize reports an observed size in character cells. It does not
+// authorize a client to control the process.
+func (turn *Turn) TerminalSize(id string, cols, rows uint32) error {
+	if cols == 0 || rows == 0 {
+		return errors.New("terminal dimensions must be positive")
+	}
+	return turn.publish(func(s *managedSession) (map[string]any, error) {
+		t := s.terminals[id]
+		if t == nil || t.owner != turn.toolOwner || t.exit != nil {
+			return nil, errors.New("unknown or exited terminal")
+		}
+		t.size = map[string]uint32{"cols": cols, "rows": rows}
+		return map[string]any{"sessionUpdate": "terminal_update", "terminalId": id, "size": t.size}, nil
+	})
 }
 
 // TerminalOutput appends bytes. On retention overflow a bounded replacement
@@ -71,6 +88,14 @@ func (turn *Turn) TerminalOutput(id string, data []byte) error {
 	terminal := s.terminals[id]
 	if terminal == nil || terminal.owner != turn.toolOwner {
 		return errors.New("unknown terminal for invocation")
+	}
+	return terminal.outputLocked(s, data)
+}
+
+func (terminal *terminalSnapshot) outputLocked(s *managedSession, data []byte) error {
+	id := terminal.id
+	if terminal.exit != nil {
+		return errors.New("terminal has already exited")
 	}
 	overflow := len(data) > TerminalOutputLimit-len(terminal.output)
 	if len(data) >= TerminalOutputLimit {
@@ -101,6 +126,10 @@ func (turn *Turn) ExitTerminal(id string, code *int64, signal *string) error {
 	if terminal == nil || terminal.owner != turn.toolOwner {
 		return errors.New("unknown terminal for invocation")
 	}
+	return terminal.exitLocked(s, code, signal)
+}
+func (terminal *terminalSnapshot) exitLocked(s *managedSession, code *int64, signal *string) error {
+	id := terminal.id
 	if terminal.exit != nil {
 		return errors.New("terminal has already exited")
 	}

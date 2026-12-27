@@ -30,9 +30,11 @@ type Prompt struct {
 type PromptHandler func(context.Context, Prompt, *Turn) (string, *acp.RPCError)
 
 type SessionInfo struct {
-	SessionID string    `json:"sessionId"`
-	Cwd       string    `json:"cwd"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Title                 string    `json:"title,omitempty"`
+	AdditionalDirectories []string  `json:"additionalDirectories,omitempty"`
+	SessionID             string    `json:"sessionId"`
+	Cwd                   string    `json:"cwd"`
+	UpdatedAt             time.Time `json:"updatedAt"`
 }
 
 // SessionManager retains sessions, message snapshots, and insertion keys in
@@ -56,6 +58,10 @@ func NewSessionManager(handler PromptHandler, settings ...SessionOptions) (*Sess
 	if len(settings) == 1 {
 		options = settings[0]
 	}
+	if err := options.validate(); err != nil {
+		return nil, err
+	}
+	options.Commands = append([]Command(nil), options.Commands...)
 	if err := validateConfig(options.ConfigOptions); err != nil {
 		return nil, err
 	}
@@ -64,31 +70,17 @@ func NewSessionManager(handler PromptHandler, settings ...SessionOptions) (*Sess
 }
 
 // NewImplementation creates connection-local handlers for NewProtocolRouter.
-// It advertises the baseline session capability and baseline prompt content.
+// Each connection receives only the methods advertised by its configuration.
 func (m *SessionManager) NewImplementation(info Implementation) *acp.Server {
 	connection := &sessionConnection{manager: m, active: map[string]*managedSession{}, cancelledThrough: map[string]uint64{}, batches: map[string]*promptBatch{}}
-	return NewImplementation(info, func(InitializeRequest) (InitializeOptions, *acp.RPCError) {
-		caps := map[string]any{}
-		mcp := map[string]any{}
-		if m.options.MCPStdio {
-			mcp["stdio"] = map[string]any{}
-		}
-		if m.options.MCPHTTP {
-			mcp["http"] = map[string]any{}
-		}
-		if len(mcp) > 0 {
-			caps["mcp"] = mcp
-		}
-		if len(m.options.ConfigOptions) > 0 {
-			caps["options"] = map[string]any{}
-		}
-		raw, _ := json.Marshal(caps)
-		return InitializeOptions{Capabilities: Capabilities{"session": raw}}, nil
-	},
+	opts := []acp.Option{
+		acp.WithMethod("session/delete", connection.deleteSession),
+		acp.WithRequestReceived("session/delete", connection.closeReceived),
+		acp.WithMethod("session/set_title", connection.setTitle),
 		acp.WithMethod("session/new", connection.newSession),
-		acp.WithMethod("session/options", connection.sessionOptions),
 		acp.WithMethod("session/set_config_option", connection.setConfig),
 		acp.WithConcurrentMethod("terminal/cancel", connection.cancelTerminal),
+		acp.WithConcurrentMethod("tool_call/cancel", connection.cancelTool),
 		acp.WithMethod("session/list", connection.listSessions),
 		acp.WithMethod("session/resume", connection.resumeSession),
 		acp.WithMethod("session/close", connection.closeSession),
@@ -96,10 +88,18 @@ func (m *SessionManager) NewImplementation(info Implementation) *acp.Server {
 		acp.WithMethod("session/prompt", connection.prompt),
 		acp.WithSequencedNotification("session/cancel", connection.cancelSession),
 		acp.WithConnectionCleanup(connection.shutdown),
-	)
+	}
+	if m.options.hasOptions() {
+		opts = append(opts, acp.WithMethod("session/options", connection.sessionOptions))
+	}
+	opts = append(opts, connection.authHandlers()...)
+	return NewImplementation(info, connection.initialize, opts...)
 }
 
 type sessionConnection struct {
+	notifyMethod     func(string, any) error
+	capabilities     Capabilities
+	authState        string
 	cancelledThrough map[string]uint64
 	batches          map[string]*promptBatch
 	manager          *SessionManager
@@ -113,19 +113,29 @@ type sessionConnection struct {
 }
 
 type managedSession struct {
-	mu        sync.Mutex
-	info      SessionInfo
-	owner     *sessionConnection
-	closing   bool
-	closeDone chan struct{}
-	history   []historyEntry
-	tools     map[string]*toolSnapshot
-	terminals map[string]*terminalSnapshot
-	settings  SessionSettings
-	keys      map[string]string
-	state     foregroundState
-	batch     *promptBatch
-	next      []Prompt
+	parent      *managedSession
+	children    []*managedSession
+	usage       map[string]any
+	plans       map[string]*timelineItem
+	compactions map[string]*timelineItem
+	background  []*backgroundWork
+	deleting    bool
+	deleted     chan struct{}
+	commands    []Command
+	discovery   *discoveryRun
+	mu          *sync.Mutex // one ordering lock for the complete session tree
+	info        SessionInfo
+	owner       *sessionConnection
+	closing     bool
+	closeDone   chan struct{}
+	history     []historyEntry
+	tools       map[string]*toolSnapshot
+	terminals   map[string]*terminalSnapshot
+	settings    SessionSettings
+	keys        map[string]string
+	state       foregroundState
+	batch       *promptBatch
+	next        []Prompt
 }
 
 type messageSnapshot struct {
@@ -169,6 +179,7 @@ func (c *sessionConnection) bind(ctx *acp.MethodContext) bool {
 		c.ctx, c.cancel = context.WithCancel(ctx.ConnectionContext())
 		c.notify = func(params any) error { return ctx.Notify("session/update", params) }
 		c.request = ctx.RequestContext
+		c.notifyMethod = ctx.Notify
 	}
 	return c.ctx.Err() == nil
 }
@@ -180,7 +191,7 @@ func (c *sessionConnection) attachLocked(session *managedSession) bool {
 		return false
 	}
 	c.active[session.info.SessionID] = session
-	session.owner = c
+	session.setOwnerLocked(c)
 	session.closing = false
 	session.closeDone = make(chan struct{})
 	return true
@@ -211,6 +222,13 @@ func (c *sessionConnection) shutdown() {
 }
 
 func (session *managedSession) sendLocked(update any) error {
+	if state, ok := update.(foregroundState); ok {
+		state.Background = make([]json.RawMessage, 0, len(session.background))
+		for _, work := range session.background {
+			state.Background = append(state.Background, work.reference)
+		}
+		update = state
+	}
 	owner := session.owner
 	if owner == nil || owner.ctx.Err() != nil {
 		return context.Canceled
@@ -221,6 +239,8 @@ func (session *managedSession) sendLocked(update any) error {
 	}{session.info.SessionID, update})
 	if err != nil {
 		owner.cancel()
+	} else if _, ok := update.(foregroundState); ok && session.parent != nil {
+		err = session.parent.sendLocked(session.announcementLocked(true))
 	}
 	return err
 }
@@ -228,7 +248,11 @@ func (session *managedSession) sendLocked(update any) error {
 func (session *managedSession) closeLocked() <-chan struct{} {
 	if !session.closing {
 		session.closing = true
+		session.stopDiscoveryLocked()
 		session.next = nil
+		for _, work := range session.background {
+			work.cancel()
+		}
 		if session.batch != nil {
 			session.batch.cancel()
 		} else {
@@ -239,6 +263,9 @@ func (session *managedSession) closeLocked() <-chan struct{} {
 }
 
 func (session *managedSession) finishCloseLocked() {
+	if len(session.background) > 0 || session.batch != nil {
+		return
+	}
 	owner := session.owner
 	if owner == nil {
 		return
@@ -247,7 +274,9 @@ func (session *managedSession) finishCloseLocked() {
 	delete(owner.active, session.info.SessionID)
 	delete(owner.batches, session.info.SessionID)
 	owner.mu.Unlock()
-	session.owner = nil
+	session.setOwnerLocked(nil)
+	session.settings.MCPServers = nil
+	session.settings.AdditionalDirectories = nil
 	close(session.closeDone)
 }
 
@@ -265,9 +294,12 @@ func (c *sessionConnection) newSession(ctx *acp.MethodContext, raw json.RawMessa
 		return nil, setupErr
 	}
 	session := &managedSession{
+		mu:       new(sync.Mutex),
 		settings: settings,
-		info:     SessionInfo{Cwd: filepath.Clean(cwd), UpdatedAt: time.Now().UTC()},
-		keys:     map[string]string{}, state: idleState("", nil),
+		commands: c.manager.options.Commands,
+		info:     SessionInfo{Cwd: filepath.Clean(cwd), UpdatedAt: time.Now().UTC(), AdditionalDirectories: settings.AdditionalDirectories},
+		keys:     map[string]string{},
+		state:    idleState("", nil),
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -283,7 +315,10 @@ func (c *sessionConnection) newSession(ctx *acp.MethodContext, raw json.RawMessa
 		return nil, requestCancelled()
 	}
 	c.manager.sessions[session.info.SessionID] = session
-	return map[string]any{"sessionId": session.info.SessionID, "configOptions": nonNilConfig(session.settings.ConfigOptions)}, nil
+	result := setupResult(session.settings.ConfigOptions, session.commands)
+	result["sessionId"] = session.info.SessionID
+	session.discoverAfterResponse(ctx)
+	return result, nil
 }
 
 func (c *sessionConnection) listSessions(_ *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
@@ -306,6 +341,9 @@ func (c *sessionConnection) listSessions(_ *acp.MethodContext, raw json.RawMessa
 	c.manager.mu.Lock()
 	sessions := make([]*managedSession, 0, len(c.manager.sessions))
 	for _, session := range c.manager.sessions {
+		if session.parent != nil {
+			continue
+		}
 		sessions = append(sessions, session)
 	}
 	c.manager.mu.Unlock()
@@ -313,8 +351,9 @@ func (c *sessionConnection) listSessions(_ *acp.MethodContext, raw json.RawMessa
 	for _, session := range sessions {
 		session.mu.Lock()
 		info := session.info
+		deleting := session.deleting
 		session.mu.Unlock()
-		if cwd == "" || cwd == info.Cwd {
+		if !deleting && (cwd == "" || cwd == info.Cwd) {
 			infos = append(infos, info)
 		}
 	}
@@ -360,6 +399,12 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	cwd, _ := requiredString(fields, "cwd")
+	if session.parent != nil {
+		return nil, childRestricted()
+	}
+	if session.deleting {
+		return nil, unknownSession(id)
+	}
 	if filepath.Clean(cwd) != session.info.Cwd {
 		return nil, invalidParams("cwd does not match the session")
 	}
@@ -377,6 +422,8 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 		return nil, requestCancelled()
 	}
 	session.settings = settings
+	session.info.AdditionalDirectories = settings.AdditionalDirectories
+	session.stopDiscoveryLocked()
 	if replay {
 		for _, entry := range session.history {
 			if err := entry.replayLocked(session); err != nil {
@@ -387,10 +434,34 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 			return nil, syncFailure()
 		}
 	}
+	if session.info.Title != "" {
+		if err := session.sendLocked(map[string]any{"sessionUpdate": "session_info_update", "title": session.info.Title, "updatedAt": session.info.UpdatedAt}); err != nil {
+			return nil, syncFailure()
+		}
+	}
+	if session.usage != nil {
+		if err := session.sendLocked(session.usage); err != nil {
+			return nil, syncFailure()
+		}
+	}
+	if err := session.syncChildrenLocked(replay); err != nil {
+		return nil, syncFailure()
+	}
+	if !replay {
+		for _, work := range session.background {
+			if work.entry.child != nil {
+				continue
+			}
+			if err := work.entry.replayLocked(session); err != nil {
+				return nil, syncFailure()
+			}
+		}
+	}
 	if err := session.sendLocked(session.state); err != nil {
 		return nil, syncFailure()
 	}
-	return map[string]any{"configOptions": nonNilConfig(session.settings.ConfigOptions)}, nil
+	session.discoverAfterResponse(ctx)
+	return setupResult(session.settings.ConfigOptions, session.commands), nil
 }
 
 func (c *sessionConnection) closeSession(ctx *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
@@ -401,6 +472,9 @@ func (c *sessionConnection) closeSession(ctx *acp.MethodContext, raw json.RawMes
 	session := c.manager.lookup(id)
 	if session == nil {
 		return struct{}{}, nil
+	}
+	if session.parent != nil {
+		return nil, childRestricted()
 	}
 	session.mu.Lock()
 	var done <-chan struct{}
@@ -429,7 +503,7 @@ func (c *sessionConnection) cancelSession(sequence uint64, raw json.RawMessage) 
 
 func (c *sessionConnection) closeReceived(sequence uint64, raw json.RawMessage) {
 	id, rpcErr := sessionID(raw)
-	if rpcErr == nil && c.manager.lookup(id) != nil {
+	if s := c.manager.lookup(id); rpcErr == nil && s != nil && s.parent == nil {
 		c.cancelThrough(sequence, id, false)
 	}
 }
@@ -438,6 +512,9 @@ func (c *sessionConnection) cancelThrough(sequence uint64, id string, requireAct
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if requireActive && c.active[id] == nil {
+		if child := c.batches[id]; child != nil {
+			child.cancel()
+		}
 		return
 	}
 	c.cancelledThrough[id] = max(c.cancelledThrough[id], sequence)

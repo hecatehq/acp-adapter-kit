@@ -2,6 +2,7 @@ package v2
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -25,7 +26,7 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 		return nil, invalidParams("prompt must contain content")
 	}
 	for _, block := range content {
-		if !validPromptContent(block) {
+		if !c.manager.options.validPromptContent(block) {
 			return nil, invalidParams("unsupported or malformed prompt content")
 		}
 	}
@@ -39,6 +40,9 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 	session := c.manager.lookup(id)
 	if session == nil {
 		return nil, unknownSession(id)
+	}
+	if session.parent != nil {
+		return nil, childRestricted()
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -63,7 +67,16 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 	messageID := newMessageID()
 	job := Prompt{SessionID: id, Cwd: session.info.Cwd, MessageID: messageID, Content: cloneContent(content), sequence: ctx.Sequence()}
 	// Commit the insertion and its key together before echoing or executing work.
-	message := &messageSnapshot{SessionUpdate: "user_message", MessageID: messageID, Content: cloneContent(content)}
+	echo := cloneContent(content)
+	if c.manager.options.PrivateAttachments {
+		for i, block := range echo {
+			f := decodeObject(block)
+			if kind, _ := requiredString(f, "type"); kind != "text" {
+				echo[i] = json.RawMessage(`{"type":"text","text":"[attachment]"}`)
+			}
+		}
+	}
+	message := &messageSnapshot{SessionUpdate: "user_message", MessageID: messageID, Content: echo}
 	session.history = append(session.history, historyEntry{message: message})
 	if key != "" {
 		session.keys[key] = messageID
@@ -88,7 +101,7 @@ func promptResponse(id string) any {
 	}{id}
 }
 
-func validPromptContent(raw json.RawMessage) bool {
+func (o SessionOptions) validPromptContent(raw json.RawMessage) bool {
 	fields, rpcErr := requestFields(raw, false)
 	if rpcErr != nil {
 		return false
@@ -105,6 +118,18 @@ func validPromptContent(raw json.RawMessage) bool {
 		_, nameValid := requiredString(fields, "name")
 		_, uriValid := requiredString(fields, "uri")
 		return nameValid && uriValid
+	case "image", "audio":
+		data, ok := requiredString(fields, "data")
+		_, mime := requiredString(fields, "mimeType")
+		_, err := base64.StdEncoding.Strict().DecodeString(data)
+		return ((kind == "image" && o.Image) || (kind == "audio" && o.Audio)) && ok && mime && err == nil
+	case "resource":
+		r := decodeObject(fields["resource"])
+		_, uri := requiredString(r, "uri")
+		_, hasText := requiredString(r, "text")
+		blob, hasBlob := requiredString(r, "blob")
+		_, err := base64.StdEncoding.Strict().DecodeString(blob)
+		return o.EmbeddedContext && uri && hasText != hasBlob && err == nil && !(presentValue(r["text"]) && presentValue(r["blob"]))
 	default:
 		return false
 	}
@@ -113,6 +138,8 @@ func validPromptContent(raw json.RawMessage) bool {
 // Turn emits output and waiting states for one invocation. Calls after the
 // invocation finishes or its foreground work is cancelled are rejected.
 type Turn struct {
+	delegations    map[*permissionWait]struct{}
+	thoughts       map[string]*messageSnapshot
 	ownedTools     []*toolSnapshot
 	ownedTerminals []*terminalSnapshot
 	session        *managedSession
@@ -148,11 +175,30 @@ func (turn *Turn) Text(text string) error {
 	}
 	turn.text.WriteString(text)
 	session.info.UpdatedAt = time.Now().UTC()
-	return session.sendLocked(struct {
-		SessionUpdate string `json:"sessionUpdate"`
-		MessageID     string `json:"messageId"`
-		Content       any    `json:"content"`
-	}{"agent_message_chunk", turn.messageID, map[string]string{"type": "text", "text": text}})
+	return session.sendTextLocked("agent_message_chunk", turn.messageID, text)
+}
+
+// Leave headroom for the envelope and JSON escaping (up to six bytes for a
+// single ASCII control character). Never split a valid UTF-8 code point.
+const textChunkLimit = 128 * 1024
+
+func (s *managedSession) sendTextLocked(kind, id, text string) error {
+	for {
+		n := min(len(text), textChunkLimit)
+		for n > 0 && n < len(text) && !utf8.RuneStart(text[n]) {
+			n--
+		}
+		if n == 0 && len(text) > 0 {
+			return errors.New("invalid UTF-8 stream")
+		}
+		if err := s.sendLocked(map[string]any{"sessionUpdate": kind, "messageId": id, "content": map[string]string{"type": "text", "text": text[:n]}}); err != nil {
+			return err
+		}
+		if n == len(text) {
+			return nil
+		}
+		text = text[n:]
+	}
 }
 
 // SetState reports running or requires_action. The manager reports idle after
@@ -219,28 +265,18 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 		session.mu.Unlock()
 
 		reason, rpcErr := m.invoke(batch.ctx, job, turn)
+		turn.drain()
 		session.mu.Lock()
-		turn.active = false
-		waits := make([]<-chan struct{}, 0, len(turn.permissions))
-		for wait := range turn.permissions {
-			wait.cancel()
-			waits = append(waits, wait.done)
-		}
-		session.mu.Unlock()
-		for _, done := range waits {
-			<-done
-		}
-		session.mu.Lock()
-		terminalCancelled := reason == "cancelled" && turn.terminalCancelledLocked()
+		operationCancelled := reason == "cancelled" && (turn.terminalCancelledLocked() || turn.toolCancelledLocked())
 		turn.finalizeTerminalsLocked()
-		turn.finalizeToolsLocked(batch.ctx.Err() != nil || terminalCancelled)
+		turn.finalizeToolsLocked(batch.ctx.Err() != nil || operationCancelled)
 		if batch.ctx.Err() != nil {
 			m.finishBatchLocked(session, batch, "cancelled", nil)
 			session.mu.Unlock()
 			return
 		}
-		if terminalCancelled && rpcErr == nil {
-			// A terminal stop ends this invocation, not other accepted inputs.
+		if operationCancelled && rpcErr == nil {
+			// A scoped stop ends this invocation, not other accepted inputs.
 			session.next = append(batch.queue, session.next...)
 			batch.queue = nil
 			m.finishBatchLocked(session, batch, "cancelled", nil)
@@ -290,6 +326,9 @@ func (m *SessionManager) finishBatchLocked(session *managedSession, batch *promp
 	session.info.UpdatedAt = time.Now().UTC()
 	_ = session.sendLocked(session.state)
 	session.batch = nil
+	if reason == "end_turn" {
+		session.refreshCommandsLocked()
+	}
 	if session.owner != nil {
 		session.owner.mu.Lock()
 		if session.owner.batches[session.info.SessionID] == batch {

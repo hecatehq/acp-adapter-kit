@@ -43,7 +43,16 @@ type permissionWait struct {
 // RequestPermission blocks this invocation until the client responds or work is
 // cancelled. Only a selected, offered allow kind approves. RPC failures and
 // malformed, cancelled, or future outcomes never authorize work.
-func (turn *Turn) RequestPermission(request PermissionRequest) (decision PermissionDecision, err error) {
+func (turn *Turn) RequestPermission(request PermissionRequest) (PermissionDecision, error) {
+	return turn.RequestPermissionContext(turn.batch.ctx, request)
+}
+
+// RequestPermissionContext also abandons an outstanding request when its
+// operation is stopped independently of the rest of the foreground work.
+func (turn *Turn) RequestPermissionContext(ctx context.Context, request PermissionRequest) (decision PermissionDecision, err error) {
+	if ctx.Err() != nil {
+		return decision, ctx.Err()
+	}
 	// Marshal before taking ownership, so caller mutations after return cannot
 	// alter replay or the offered choices used to interpret the response.
 	if len(request.Options) == 0 {
@@ -148,6 +157,8 @@ func (turn *Turn) RequestPermission(request PermissionRequest) (decision Permiss
 		}
 	}
 	waitCtx, cancel := context.WithCancel(turn.batch.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
 	wait := &permissionWait{cancel: cancel, done: make(chan struct{})}
 	if turn.permissions == nil {
 		turn.permissions = map[*permissionWait]struct{}{}
@@ -164,6 +175,9 @@ func (turn *Turn) RequestPermission(request PermissionRequest) (decision Permiss
 	delete(turn.permissions, wait)
 	if turn.checkLocked() != nil {
 		return PermissionDecision{}, context.Canceled
+	}
+	if ctx.Err() != nil {
+		transportErr = context.Canceled
 	}
 	if transportErr != nil {
 		err = transportErr
@@ -191,8 +205,7 @@ func (turn *Turn) RequestPermission(request PermissionRequest) (decision Permiss
 		var status string
 		_ = json.Unmarshal(tool.fields["status"], &status)
 		if !finalToolStatus(status) {
-			tool.fields["status"] = json.RawMessage(`"cancelled"`)
-			_ = session.sendLocked(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": toolID, "status": "cancelled"})
+			tool.finishLocked(session, "cancelled")
 		}
 	}
 	_ = turn.waitingStateLocked()

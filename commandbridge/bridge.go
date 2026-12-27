@@ -112,8 +112,14 @@ const (
 type PromptFailureClassifier func(Session, adapterprocess.Spec, adapterprocess.Result, error) PromptFailureKind
 
 type Spec struct {
-	Runner         Runner
-	CommandStarter CommandStarter
+	// Enable only when BuildPrompt can honor these at system precedence.
+	SystemPrompt, SystemPromptOverride bool
+	// Status probes are optional fixed-argv commands. The parser must distinguish
+	// an unknown or failed probe from evidence that the user is signed out.
+	BuildAuthStatus func() (adapterprocess.Spec, error)
+	ParseAuthStatus func(adapterprocess.Result, error) string
+	Runner          Runner
+	CommandStarter  CommandStarter
 	// DiscoverCommands publishes a replacement provider command snapshot after
 	// session lifecycle changes. It is optional: static Commands remain useful
 	// for runtimes without an authoritative discovery surface.
@@ -187,15 +193,16 @@ type commandSnapshot struct {
 }
 
 type Session struct {
-	ID                    string
-	CWD                   string
-	AdditionalDirectories []string
-	MCPServers            []runtimeacp.MCPServer
-	Config                map[string]string
-	ModeID                string
-	Title                 string
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	SystemPrompt, SystemPromptMode string
+	ID                             string
+	CWD                            string
+	AdditionalDirectories          []string
+	MCPServers                     []runtimeacp.MCPServer
+	Config                         map[string]string
+	ModeID                         string
+	Title                          string
+	CreatedAt                      time.Time
+	UpdatedAt                      time.Time
 	// PromptCount counts successful prompt commands run for this ACP session ID.
 	PromptCount int
 	// Adopted is true when the bridge adopted a host-known session ID via load/resume.

@@ -141,6 +141,22 @@ func updates(t *testing.T, replies []acptest.Response) []observedUpdate {
 			continue
 		}
 		var update observedUpdate
+		var header struct {
+			SessionID string
+			Update    struct {
+				Kind string `json:"sessionUpdate"`
+			}
+		}
+		if err := json.Unmarshal(reply.Params, &header); err != nil {
+			t.Fatal(err)
+		}
+		// Child associations mirror a nested state object rather than a string.
+		if header.Update.Kind == "subagent_update" {
+			update.SessionID = header.SessionID
+			update.Update.Kind = header.Update.Kind
+			result = append(result, update)
+			continue
+		}
 		if err := json.Unmarshal(reply.Params, &update); err != nil {
 			t.Fatal(err)
 		}

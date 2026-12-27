@@ -222,7 +222,7 @@ For MCP over ACP, use `ServerID` on server declarations and `ServerID` with
 available for legacy peers. Use one addressing scheme per peer; the kit
 does not translate between them.
 
-## Experimental ACP v2 foundation
+## Experimental ACP v2
 
 The kit provides `acp.NegotiateProtocolVersion` for initialization handlers
 preparing explicit version-specific implementations. It selects the highest
@@ -306,9 +306,19 @@ return router.Serve(os.Stdin, os.Stdout)
 ```
 
 The example imports `context`, `os`, `acp`, and `acp/v2`.
-The manager accepts baseline text and resource-link inputs. Session setup
-validates absolute working directories and rejects unadvertised MCP transports
-and system prompts. Valid initial values for unknown config options are ignored.
+Session setup validates absolute working directories, replaces additional
+roots and MCP settings on resume, and rejects unsupported MCP transports and
+system prompts. Baseline prompts accept text and resource links. Set the
+image, audio and embedded-context options only when the handler can consume
+them. The system prompt options accept text blocks in append mode and,
+when explicitly enabled, override mode. They are separate from prompt
+content. Select options can have flat or grouped choices. Unknown initial
+configuration IDs are ignored when the value has a valid shape.
+
+Clients can set a title on an active or closed session. Deletion stops
+foreground work, drains listed background work on the owning connection,
+and removes the whole tree from in-memory history. An optional OnDelete
+callback releases the host mapping. The host still owns any external records.
 
 A successful prompt response reports insertion with a stable `messageId`.
 Foreground completion is a separate idle `state_update`. Foreground processing of inserted inputs is sequential. Insertion keys are private,
@@ -331,10 +341,13 @@ before the response. Live updates and replay are serialized per session.
 One connection can own a session at a time; close or disconnect permits a
 different connection to resume it.
 
-Retention is in memory for the manager's lifetime. Provider execution, durable
-persistence and optional session features are separate integration layers.
-MCP forwarding, configuration, and foreground terminals are opt-in manager settings. The foreground handler must apply
-the host's execution and workspace policies when it performs work.
+Retention lasts for the manager's lifetime. The host enforces execution and
+workspace policies. Configure CheckReady to verify prerequisites at
+initialization. Commands in setup responses are complete snapshots. A
+DiscoverCommands callback can refresh them after setup, changes to
+configuration or authentication, and successful prompts. It receives
+workspace and configuration data without MCP credentials or transcript
+content and must drain when its context is cancelled.
 
 ### V2 tools and permissions
 
@@ -365,10 +378,47 @@ authorize ended work. Permission requests are never replayed. Full tool replay
 resets metadata before restoring it, preventing deleted keys from surviving on
 clients with older snapshots.
 
-This layer supports foreground tools and agent-owned display terminals. It does
-not advertise per-tool cancel controls or manage listed background work.
-Callers emitting session or terminal references must establish those referenced
-entities with the client first.
+Turn.CancellableTool and Turn.StartTerminal advertise cancellation only with
+a process-specific stop function. The caller reports the eventual status and
+drains the operation. Use RequestPermissionContext when the operation has
+a shorter lifetime than the turn. Terminal snapshots preserve arbitrary bytes
+and optional dimensions. Terminals accept no client input or resize requests.
+
+### V2 activity, background work and children
+
+Use Turn.Thought for provider-reported reasoning, Turn.Usage for context
+counters, Plan or MarkdownPlan for a replaceable plan, and RemovePlan to
+withdraw it. Compaction and CompactionChunk retain a summary. Notices are
+live only. Replay restores current snapshots in timeline order, resets long
+messages before replaying chunks, and sends current usage after replay.
+
+BackgroundTool, BackgroundTerminal and BackgroundSubagent register independent
+work on a root session. Their callbacks must honor cancellation and finish
+cleanup before returning. Each operation appears in the background list until
+it finishes. Session cancellation covers foreground work. Close, delete and
+disconnect drain both kinds of work.
+
+Subagent runs a foreground delegation. Its child turn can delegate further.
+The parent announces each child before its first session-directed message.
+Child messages, tools, permissions and cancellation use the child's own ID.
+Full parent replay includes one replay marker per announced session. Clients
+cannot prompt, reattach, rename or delete children independently.
+
+### V2 authentication and elicitation
+
+Configure Authentication with paired agent login and logout callbacks and
+optional coarse status reporting. Failed login and cancelled login have
+distinct protocol errors. The bridge never returns the login command's
+output or account details. Status changes replace the previous snapshot.
+
+Turn.Elicit and LoginWithInteraction gate form and URL requests on the
+receiving client's explicit mode support. Forms are for non-sensitive fields.
+Validate application-specific constraints in the Validate callback. URL
+mode requires HTTPS and an out-of-band Wait function. The host must bind
+the interaction to the verified account, the original connection and a
+single-use challenge. Never put secrets or personal data in URLs. Opening
+a URL alone cannot establish success. Completion goes to the requesting
+connection only. Pending questions are cancelled and drained before close.
 
 ## Verification
 
@@ -401,11 +451,15 @@ Permission rejection stops the stream;
 foreground cancellation drains the provider before idle. Legacy parser diffs
 become v2 structured changes, retaining original data in opaque metadata.
 
-This path retains in-memory sessions. Command discovery, usage and thought
-projections, durable adoption across process restarts, and per-tool/background
-controls are not advertised. Existing provider execution defaults remain in the adapter.
+The command bridge keeps session state in memory. It reuses provider command
+catalogs, discovery, login, logout, optional status probes, and parser events
+for usage, thought and plan updates. The wrapper tool and its terminal stop
+the same invocation. Only the wrapper advertises a tool stop because the
+runner cannot stop an individual nested provider operation. The bridge
+does not invent background activity, child sessions or durable adoption of
+native IDs after a restart. Execution defaults remain in the adapter.
 
-The experimental command path now advertises stdio MCP (absolute executables),
+The experimental command path advertises stdio MCP (absolute executables),
 HTTP MCP when the adapter supports it, and session options. New/resume responses
 return complete config lists. Initial values are validated before installation;
 unknown or inapplicable initial values are ignored, while invalid explicit
@@ -417,5 +471,6 @@ Agent-owned foreground terminals publish bounded byte streams and replayable
 snapshots. The command wrapper's display stream contains rendered output, never
 the provider's raw JSON event protocol. Terminal cancellation stops that provider
 invocation, reports cancelled work, and leaves the session available for later
-inputs. It does not expose a client-side command-execution RPC. Background,
-interactive input/resize, and durable terminal adoption remain out of scope.
+inputs. Prompt attachment bodies and temporary paths stay out of user-message replay.
+The CLI owns foreground execution and lifetime. It exposes no client-side
+command-execution RPC.
