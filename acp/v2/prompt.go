@@ -54,6 +54,22 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 			return promptResponse(messageID), nil
 		}
 	}
+	// Prepare the retained echo before committing a key or admitting work.
+	// An indivisible block that cannot fit on the connection is invalid.
+	messageID := newMessageID()
+	echo := cloneContent(content)
+	if c.manager.options.PrivateAttachments {
+		for i, block := range echo {
+			f := decodeObject(block)
+			if kind, _ := requiredString(f, "type"); kind != "text" {
+				echo[i] = json.RawMessage(`{"type":"text","text":"[attachment]"}`)
+			}
+		}
+	}
+	message, err := userMessage(messageID, echo)
+	if err != nil {
+		return nil, invalidParams("prompt content exceeds the message limit")
+	}
 	c.mu.Lock()
 	if ctx.Sequence() <= c.cancelledThrough[id] {
 		c.mu.Unlock()
@@ -64,26 +80,15 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 		return nil, requestCancelled()
 	}
 
-	messageID := newMessageID()
 	job := Prompt{SessionID: id, Cwd: session.info.Cwd, MessageID: messageID, Content: cloneContent(content), sequence: ctx.Sequence()}
 	// Commit the insertion and its key together before echoing or executing work.
-	echo := cloneContent(content)
-	if c.manager.options.PrivateAttachments {
-		for i, block := range echo {
-			f := decodeObject(block)
-			if kind, _ := requiredString(f, "type"); kind != "text" {
-				echo[i] = json.RawMessage(`{"type":"text","text":"[attachment]"}`)
-			}
-		}
-	}
-	message := &messageSnapshot{SessionUpdate: "user_message", MessageID: messageID, Content: echo}
 	session.history = append(session.history, historyEntry{message: message})
 	if key != "" {
 		session.keys[key] = messageID
 	}
 	session.info.UpdatedAt = time.Now().UTC()
 	c.mu.Unlock()
-	_ = session.sendLocked(message)
+	_ = message.sendLocked(session, false)
 	switch {
 	case session.batch == nil:
 		c.manager.startBatchLocked(session, []Prompt{job})
@@ -197,6 +202,12 @@ func (turn *Turn) Text(text string) error {
 const textChunkLimit = 128 * 1024
 
 func (s *managedSession) sendTextLocked(kind, id, text string) error {
+	return splitText(text, func(part string) error {
+		return s.sendLocked(map[string]any{"sessionUpdate": kind, "messageId": id, "content": map[string]string{"type": "text", "text": part}})
+	})
+}
+
+func splitText(text string, emit func(string) error) error {
 	for {
 		n := min(len(text), textChunkLimit)
 		for n > 0 && n < len(text) && !utf8.RuneStart(text[n]) {
@@ -205,7 +216,7 @@ func (s *managedSession) sendTextLocked(kind, id, text string) error {
 		if n == 0 && len(text) > 0 {
 			return errors.New("invalid UTF-8 stream")
 		}
-		if err := s.sendLocked(map[string]any{"sessionUpdate": kind, "messageId": id, "content": map[string]string{"type": "text", "text": text[:n]}}); err != nil {
+		if err := emit(text[:n]); err != nil {
 			return err
 		}
 		if n == len(text) {

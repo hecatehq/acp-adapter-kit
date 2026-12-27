@@ -46,7 +46,7 @@ func TestProxyBeforeInitializationAndFrameBounds(t *testing.T) {
 	if d.More() {
 		t.Fatal("unexpected response to notification")
 	}
-	if err := ServeProtocolProxy(context.Background(), strings.NewReader(strings.Repeat("x", maxMessageBytes)), io.Discard, open); err == nil || calls != 2 {
+	if err := ServeProtocolProxy(context.Background(), strings.NewReader(strings.Repeat("x", MaxMessageBytes)), io.Discard, open); err == nil || calls != 2 {
 		t.Fatalf("oversized client frame accepted: %v / %d", err, calls)
 	}
 }
@@ -131,7 +131,7 @@ func startProxy(t *testing.T, output io.Writer) (*io.PipeWriter, *io.PipeWriter,
 }
 
 func TestProxyRejectsMalformedOrOversizedAgentFrames(t *testing.T) {
-	for _, raw := range []string{"{secret", strings.Repeat("x", maxMessageBytes), `{"jsonrpc":"2.0","id":null,"method":"_bad"}`} {
+	for _, raw := range []string{"{secret", strings.Repeat("x", MaxMessageBytes), `{"jsonrpc":"2.0","id":null,"method":"_bad"}`} {
 		var output bytes.Buffer
 		_, agent, _, done, p := startProxy(t, &output)
 		fmt.Fprintln(agent, raw)
@@ -225,7 +225,7 @@ func TestProxyPreservesNearLimitRuntimeFrames(t *testing.T) {
 	var output bytes.Buffer
 	client, agent, received, done, _ := startProxy(t, &output)
 	fmt.Fprintln(agent, proxyResult)
-	frame := `{"jsonrpc":"2.0","method":"_extension","params":{"html":"` + strings.Repeat("<", maxMessageBytes-100) + `"}}`
+	frame := `{"jsonrpc":"2.0","method":"_extension","params":{"html":"` + strings.Repeat("<", MaxMessageBytes-100) + `"}}`
 	fmt.Fprintln(agent, frame)
 	client.Close()
 	if _, err := received.ReadByte(); err != io.EOF {

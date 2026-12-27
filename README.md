@@ -399,6 +399,13 @@ withdraw it. Compaction and CompactionChunk retain a summary. Notices are
 live only. Replay restores current snapshots in timeline order, resets long
 messages before replaying chunks, and sends current usage after replay.
 
+The transport limits frames to 1 MiB. Long user text and child instructions
+stream under stable message IDs. The prompt handler receives the original input
+blocks. Tool content and compaction summaries replay as bounded chunks when
+their combined snapshots grow large. Supply individual tool items and summary
+blocks that fit in a frame. The kit rejects indivisible oversized blocks before
+retaining them.
+
 BackgroundTool, BackgroundTerminal and BackgroundSubagent register independent
 work on a root session. Their callbacks must honor cancellation and finish
 cleanup before returning. Each operation appears in the background list until
@@ -435,6 +442,17 @@ Run the kit test suite with:
 go test ./...
 go vet ./...
 go test -race ./...
+```
+
+The Linux job also checks a synthetic session against the
+[beta.9 JSON Schema](https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd/schema/v2/schema.json).
+It exercises every entry in the published method table and every named session
+update variant. To reproduce it locally, download that file and run the test
+with its absolute path. The test verifies the file checksum before compiling
+the schema. It uses no real provider or credentials.
+
+```sh
+ACP_V2_SCHEMA=/path/to/schema.json go test -count=1 -race -run '^TestPublishedV2Schema$' ./acp/v2
 ```
 
 CI runs the complete suite natively on macOS and Windows as well as the Linux

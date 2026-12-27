@@ -167,7 +167,7 @@ type proxyFrame struct {
 func readProxyFrames(ctx context.Context, r io.Reader) <-chan proxyFrame {
 	frames := make(chan proxyFrame)
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxMessageBytes)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxMessageBytes)
 	c := connection{scanner: scanner, protocolRouting: true}
 	go func() {
 		for {
@@ -328,7 +328,7 @@ func newProxyDisplay(output io.Writer) *proxyDisplay {
 }
 
 func (d *proxyDisplay) send(raw json.RawMessage) error {
-	if len(raw) >= maxMessageBytes {
+	if len(raw) >= MaxMessageBytes {
 		return errors.New("ACP client frame too large")
 	}
 	if d.outstanding == cap(d.jobs) {

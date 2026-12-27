@@ -46,11 +46,18 @@ func (turn *Turn) StartTerminal(id, command, cwd string, cancel context.CancelFu
 		return errors.New("terminal ID is already in use")
 	}
 	terminal := &terminalSnapshot{owner: turn.toolOwner, id: id, command: command, cwd: cwd, cancel: cancel}
+	if err := terminal.checkSize(); err != nil {
+		return err
+	}
 	s.terminals[id] = terminal
 	turn.ownedTerminals = append(turn.ownedTerminals, terminal)
 	s.history = append(s.history, historyEntry{terminal: terminal})
 	return s.sendLocked(terminal.snapshot())
 }
+func (t *terminalSnapshot) checkSize() error {
+	return checkUpdateSize(t.snapshot(), base64.StdEncoding.EncodedLen(TerminalOutputLimit))
+}
+
 func (t *terminalSnapshot) snapshot() map[string]any {
 	caps := map[string]any{}
 	if t.cancel != nil && t.exit == nil {
@@ -132,13 +139,19 @@ func (terminal *terminalSnapshot) exitLocked(s *managedSession, code *int64, sig
 	if terminal.exit != nil {
 		return errors.New("terminal has already exited")
 	}
-	terminal.exit = map[string]any{}
+	exit := map[string]any{}
 	if code != nil {
-		terminal.exit["exitCode"] = *code
+		exit["exitCode"] = *code
 	}
 	if signal != nil {
-		terminal.exit["signal"] = *signal
+		exit["signal"] = *signal
+		candidate := *terminal
+		candidate.exit = exit
+		if err := checkUpdateSize(candidate.snapshot(), 0); err != nil {
+			return err
+		}
 	}
+	terminal.exit = exit
 	terminal.cancel = nil
 	return s.sendLocked(map[string]any{"sessionUpdate": "terminal_update", "terminalId": id, "exitStatus": terminal.exit, "capabilities": map[string]any{}})
 }
