@@ -68,9 +68,9 @@ func NewRootCommand(spec Spec) *cobra.Command {
 			if len(args) != 0 {
 				return fmt.Errorf("unknown argument: %s", args[0])
 			}
-			if experimentalV2 {
-				if runtimeBinary != "" || spec.Command == nil {
-					return fmt.Errorf("experimental ACP v2 requires the built-in command bridge")
+			if experimentalV2 && runtimeBinary == "" {
+				if spec.Command == nil {
+					return fmt.Errorf("experimental ACP v2 requires a command bridge or an explicit ACP runtime")
 				}
 				return commandbridge.NewProtocolServer(spec.Info, *spec.Command).Serve(spec.Stdin, stdout)
 			}
@@ -80,14 +80,18 @@ func NewRootCommand(spec Spec) *cobra.Command {
 				if runtimeWorkDir == "" {
 					return fmt.Errorf("--runtime-workdir is required when --runtime-binary is set")
 				}
+				launch := runtimeproc.LaunchSpec{
+					Binary:     runtimeBinary,
+					Args:       runtimeArgs,
+					WorkDir:    runtimeWorkDir,
+					InheritEnv: append([]string(nil), spec.Runtime.InheritEnv...),
+					ExtraEnv:   cloneStringMap(spec.Runtime.ExtraEnv),
+				}
+				if experimentalV2 {
+					return runtimehost.ServeProtocolProxy(cmd.Context(), launch, spec.Stdin, stdout)
+				}
 				host := runtimehost.NewDeferred(cmd.Context(), runtimehost.Spec{
-					Launch: runtimeproc.LaunchSpec{
-						Binary:     runtimeBinary,
-						Args:       runtimeArgs,
-						WorkDir:    runtimeWorkDir,
-						InheritEnv: append([]string(nil), spec.Runtime.InheritEnv...),
-						ExtraEnv:   cloneStringMap(spec.Runtime.ExtraEnv),
-					},
+					Launch: launch,
 					ClientInfo: runtimeacp.ImplementationInfo{
 						Name:    info.Name,
 						Title:   info.Title,
@@ -114,7 +118,7 @@ func NewRootCommand(spec Spec) *cobra.Command {
 	cmd.SetIn(spec.Stdin)
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
-	cmd.Flags().BoolVar(&experimentalV2, "experimental-acp-v2", false, "Enable experimental ACP v2 negotiation for the built-in command bridge")
+	cmd.Flags().BoolVar(&experimentalV2, "experimental-acp-v2", false, "Enable experimental ACP v2 negotiation for the command bridge or an explicit ACP runtime")
 	cmd.Flags().StringVar(&runtimeBinary, "runtime-binary", "", "runtime executable to launch instead of scaffold handlers")
 	cmd.Flags().StringVar(&runtimeWorkDir, "runtime-workdir", "", "absolute working directory for the runtime process")
 	cmd.Flags().StringArrayVar(&runtimeArgs, "runtime-arg", nil, "argument to pass to the runtime process; repeat to pass multiple arguments")
