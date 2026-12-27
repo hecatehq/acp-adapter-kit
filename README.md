@@ -341,6 +341,13 @@ before the response. Live updates and replay are serialized per session.
 One connection can own a session at a time; close or disconnect permits a
 different connection to resume it.
 
+Use `Turn.EndMessage` for an explicit boundary between assistant messages.
+The command bridge does this across tool and permission events so progress
+and the final answer have distinct IDs during streaming and replay. When an
+operator stops a single invocation through the underlying runtime, return
+`"cancelled", nil` after it drains. Queued inputs remain eligible to run.
+Report internal timeouts and failures with a non-nil RPC error.
+
 Retention lasts for the manager's lifetime. The host enforces execution and
 workspace policies. Configure CheckReady to verify prerequisites at
 initialization. Commands in setup responses are complete snapshots. A

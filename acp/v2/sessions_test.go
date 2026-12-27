@@ -823,3 +823,59 @@ func TestSessionManagerRequiresPromptHandler(t *testing.T) {
 		t.Fatal("manager accepted a nil prompt handler")
 	}
 }
+
+func TestHandlerReportsOperatorCancellationAndNextPromptSurvives(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	manager, err := v2.NewSessionManager(func(ctx context.Context, _ v2.Prompt, turn *v2.Turn) (string, *acp.RPCError) {
+		if calls.Add(1) == 1 {
+			if err := turn.ToolCall(v2.ToolCallUpdate{ToolCallID: "work"}); err != nil {
+				panic(err)
+			}
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			// The user stopped this operation in the underlying runtime.
+			return "cancelled", nil
+		}
+		_ = turn.Text("still active")
+		return "", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var observed []observedUpdate
+	client := sessionClient(t, manager, acptest.WithLiveResponseHandler(func(_ *acptest.LiveClient, r acptest.Response) {
+		observed = append(observed, updates(t, []acptest.Response{r})...)
+	}))
+	cwd := t.TempDir()
+	id := newSession(t, client, cwd)
+	submit(t, client, "first", id, "one", "")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not start")
+	}
+	submit(t, client, "second", id, "two", "")
+	resume()
+	awaitState(t, client, id, cwd, "idle", "end_turn")
+	stopped := false
+	for _, event := range observed {
+		stopped = stopped || event.Update.StopReason == "cancelled"
+	}
+	if !stopped || calls.Load() != 2 {
+		t.Fatalf("operator cancellation missing or lost input: stopped=%t calls=%d", stopped, calls.Load())
+	}
+	replay := sessionRequest(t, client, "history", "session/resume", map[string]any{"sessionId": id, "cwd": cwd, "replayFrom": map[string]string{"type": "start"}})
+	for _, r := range replay {
+		if strings.Contains(string(r.Params), `"status":"cancelled"`) {
+			return
+		}
+	}
+	t.Fatal("unfinished tool did not settle as cancelled")
+}

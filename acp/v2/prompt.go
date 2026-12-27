@@ -159,6 +159,20 @@ func (turn *Turn) checkLocked() error {
 	return turn.batch.ctx.Err()
 }
 
+// EndMessage ends the current assistant message without emitting an empty
+// one. The next Text call will start a new message with its own stable ID.
+// Previously sent chunks keep their original identity and replay snapshot.
+func (turn *Turn) EndMessage() error {
+	turn.session.mu.Lock()
+	defer turn.session.mu.Unlock()
+	if err := turn.checkLocked(); err != nil {
+		return err
+	}
+	turn.messageID = ""
+	turn.text = nil
+	return nil
+}
+
 // Text appends to this invocation's agent message and retains its full snapshot
 // for replay. Chunk delivery and retained snapshots use the same message ID.
 func (turn *Turn) Text(text string) error {
@@ -267,7 +281,7 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 		reason, rpcErr := m.invoke(batch.ctx, job, turn)
 		turn.drain()
 		session.mu.Lock()
-		operationCancelled := reason == "cancelled" && (turn.terminalCancelledLocked() || turn.toolCancelledLocked())
+		operationCancelled := reason == "cancelled" && rpcErr == nil
 		turn.finalizeTerminalsLocked()
 		turn.finalizeToolsLocked(batch.ctx.Err() != nil || operationCancelled)
 		if batch.ctx.Err() != nil {
@@ -275,7 +289,7 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 			session.mu.Unlock()
 			return
 		}
-		if operationCancelled && rpcErr == nil {
+		if operationCancelled {
 			// A scoped stop ends this invocation, not other accepted inputs.
 			session.next = append(batch.queue, session.next...)
 			batch.queue = nil
@@ -283,7 +297,7 @@ func (m *SessionManager) runBatch(session *managedSession, batch *promptBatch) {
 			session.mu.Unlock()
 			return
 		}
-		if rpcErr != nil || reason == "error" || reason == "cancelled" {
+		if rpcErr != nil || reason == "error" {
 			if rpcErr == nil {
 				rpcErr = &acp.RPCError{Code: -32603, Message: "Prompt handler reported an invalid or failed outcome"}
 			}

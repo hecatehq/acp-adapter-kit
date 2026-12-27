@@ -144,3 +144,61 @@ func TestV2ProviderFailureIsNotAnAuthChallenge(t *testing.T) {
 	}
 	t.Fatal("missing failure")
 }
+
+func TestV2ToolSeparatesNarrationAndAnswer(t *testing.T) {
+	cwd := t.TempDir()
+	spec := commandbridge.Spec{
+		BuildPrompt: func(s commandbridge.Session, p runtimeacp.PromptParams) (pro.Spec, error) {
+			return pro.Spec{Command: "fixture", Dir: s.CWD}, nil
+		},
+		NewStreamParser: func(commandbridge.Session, runtimeacp.PromptParams) commandbridge.StreamParser {
+			return commandbridge.NewJSONLStreamParser(func(map[string]any) (commandbridge.JSONLMapping, error) {
+				return commandbridge.JSONLMapping{Events: []commandbridge.StreamEvent{
+					commandbridge.AgentMessageChunk("Checking "), commandbridge.AgentMessageChunk("the file."),
+					commandbridge.ToolCallStart("read", "Inspect", "read", "in_progress", nil),
+					commandbridge.ToolCallFinish("read", "Inspect", "read", "completed", nil),
+					commandbridge.AgentMessageChunk("file "), commandbridge.AgentMessageChunk("content"),
+				}}, nil
+			})
+		},
+		Runner: commandbridge.RunnerFunc(func(context.Context, pro.Spec) (pro.Result, error) { return pro.Result{Stdout: []byte("{}\n")}, nil }),
+	}
+	type message struct {
+		ID      string `json:"messageId"`
+		Kind    string `json:"sessionUpdate"`
+		Content json.RawMessage
+	}
+	chunks := make(chan message, 8)
+	c := acptest.NewLiveClient(t, commandbridge.NewProtocolServer(acp.AdapterInfo{Name: "agent", Version: "test"}, spec), acptest.WithLiveResponseHandler(func(_ *acptest.LiveClient, r acptest.Response) {
+		var p struct{ Update message }
+		if json.Unmarshal(r.Params, &p) == nil && p.Update.Kind == "agent_message_chunk" {
+			chunks <- p.Update
+		}
+	}))
+	c.Request("init", "initialize", map[string]any{"protocolVersion": 2, "info": map[string]string{"name": "client", "version": "test"}}, time.Second)
+	setup := c.Request("new", "session/new", map[string]any{"cwd": cwd}, time.Second)
+	var session struct {
+		ID string `json:"sessionId"`
+	}
+	setup[len(setup)-1].ResultInto(t, &session)
+	c.Request("prompt", "session/prompt", map[string]any{"sessionId": session.ID, "prompt": []any{map[string]string{"type": "text", "text": "read"}}}, time.Second)
+	waitV2Idle(t, c, session.ID, cwd)
+	var ids []string
+	for len(chunks) > 0 {
+		ids = append(ids, (<-chunks).ID)
+	}
+	if len(ids) != 4 || ids[0] == "" || ids[0] != ids[1] || ids[1] == ids[2] || ids[2] != ids[3] {
+		t.Fatalf("expected two distinct messages, got chunk IDs %v", ids)
+	}
+	replay := c.Request("replay", "session/resume", map[string]any{"sessionId": session.ID, "cwd": cwd, "replayFrom": map[string]string{"type": "start"}}, time.Second)
+	var got []message
+	for _, r := range replay {
+		var p struct{ Update message }
+		if json.Unmarshal(r.Params, &p) == nil && p.Update.Kind == "agent_message" {
+			got = append(got, p.Update)
+		}
+	}
+	if len(got) != 2 || got[0].ID != ids[0] || got[1].ID != ids[2] || !strings.Contains(string(got[0].Content), "Checking the file.") || !strings.Contains(string(got[1].Content), "file content") {
+		t.Fatal("replay lost the message boundary")
+	}
+}

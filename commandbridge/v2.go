@@ -268,6 +268,9 @@ func emitV2StreamEvents(ctx context.Context, turn *v2.Turn, prefix string, event
 			return err
 		}
 		if req := event.PermissionRequest; req != nil {
+			if err := turn.EndMessage(); err != nil {
+				return err
+			}
 			raw, err := json.Marshal(req.RawInput)
 			if err != nil {
 				return err
@@ -336,6 +339,11 @@ func emitV2StreamEvents(ctx context.Context, turn *v2.Turn, prefix string, event
 				return err
 			}
 		case "tool_call", "tool_call_update":
+			// Tool events separate assistant narration from the next answer. Keep
+			// adjacent text chunks in the same message, even across parser batches.
+			if err := turn.EndMessage(); err != nil {
+				return err
+			}
 			wire := make(map[string]any, len(update))
 			for k, v := range update {
 				if k != "sessionUpdate" {

@@ -15,15 +15,14 @@ import (
 const TerminalOutputLimit = 64 * 1024
 
 type terminalSnapshot struct {
-	size          map[string]uint32
-	owner         string
-	id            string
-	command       string
-	cwd           string
-	output        []byte
-	exit          map[string]any
-	cancel        context.CancelFunc
-	userCancelled bool
+	size    map[string]uint32
+	owner   string
+	id      string
+	command string
+	cwd     string
+	output  []byte
+	exit    map[string]any
+	cancel  context.CancelFunc
 }
 
 // StartTerminal announces an agent-owned display stream. cancel must be a
@@ -63,8 +62,8 @@ func (t *terminalSnapshot) snapshot() map[string]any {
 // TerminalSize reports an observed size in character cells. It does not
 // authorize a client to control the process.
 func (turn *Turn) TerminalSize(id string, cols, rows uint32) error {
-	if cols == 0 || rows == 0 {
-		return errors.New("terminal dimensions must be positive")
+	if cols == 0 || rows == 0 || cols > 65535 || rows > 65535 {
+		return errors.New("terminal dimensions must be between 1 and 65535")
 	}
 	return turn.publish(func(s *managedSession) (map[string]any, error) {
 		t := s.terminals[id]
@@ -182,16 +181,6 @@ func (c *sessionConnection) cancelTerminal(_ *acp.MethodContext, raw json.RawMes
 	if terminal == nil || terminal.exit != nil || terminal.cancel == nil {
 		return nil, invalidParams("terminal is unknown, exited, or not cancellable")
 	}
-	terminal.userCancelled = true
 	terminal.cancel()
 	return struct{}{}, nil
-}
-
-func (turn *Turn) terminalCancelledLocked() bool {
-	for _, t := range turn.ownedTerminals {
-		if t.userCancelled {
-			return true
-		}
-	}
-	return false
 }
