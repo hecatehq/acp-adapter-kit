@@ -15,8 +15,7 @@ import (
 )
 
 // NewProtocolServer routes each connection to v1 or experimental v2. V1 keeps
-// its complete command bridge; v2 advertises only the baseline session features
-// implemented by SessionManager. The v2 manager is shared for in-memory resume.
+// its own command bridge; v2 shares a manager for in-process resume.
 func NewProtocolServer(info acp.AdapterInfo, spec Spec) *acp.Server {
 	bridge := New(spec)
 	config := []v2.ConfigOption{}
@@ -28,7 +27,7 @@ func NewProtocolServer(info acp.AdapterInfo, spec Spec) *acp.Server {
 		}
 		config = append(config, v2.ConfigOption{ConfigID: option.ID, Name: option.Name, Description: option.Description, Category: option.Category, Type: "select", CurrentValue: current, Options: choices})
 	}
-	manager, managerErr := v2.NewSessionManager(bridge.runV2Prompt, v2.SessionOptions{MCPStdio: true, MCPHTTP: info.Capabilities.MCPHTTP, ConfigOptions: config})
+	manager, managerErr := v2.NewSessionManager(bridge.runV2Prompt, bridge.sessionOptionsV2(info, config))
 	return acp.NewProtocolRouter(map[uint16]acp.ProtocolFactory{
 		1: func() *acp.Server { return acp.NewServer(info, New(spec).Options()...) },
 		2: func() *acp.Server {
@@ -44,7 +43,7 @@ func NewProtocolServer(info acp.AdapterInfo, spec Spec) *acp.Server {
 
 func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Turn) (reason string, rpcErr *acp.RPCError) {
 	if b.spec.BuildPrompt == nil {
-		return "", &acp.RPCError{Code: -32004, Message: "Prompt execution is unavailable"}
+		return "", &acp.RPCError{Code: -32603, Message: "Prompt execution is unavailable"}
 	}
 	params := runtimeacp.PromptParams{SessionID: prompt.SessionID}
 	for _, raw := range prompt.Content {
@@ -60,43 +59,47 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		nativeID, err := b.newID()
 		if err != nil {
 			b.mu.Unlock()
-			return "", &acp.RPCError{Code: -32000, Message: "Native session ID generation failed"}
+			return "", &acp.RPCError{Code: -32603, Message: "Native session ID generation failed"}
 		}
 		for _, existing := range b.sessions {
 			if existing.ID == nativeID {
 				b.mu.Unlock()
-				return "", &acp.RPCError{Code: -32000, Message: "Native session ID is already in use"}
+				return "", &acp.RPCError{Code: -32603, Message: "Native session ID is already in use"}
 			}
 		}
 		state = &sessionState{Session: Session{ID: nativeID, CWD: prompt.Cwd, Config: defaultConfig(b.spec.Options)}}
 		b.sessions[prompt.SessionID] = state
 	}
-	state.MCPServers = nil
-	for _, server := range prompt.Settings.MCPServers {
-		raw, _ := json.Marshal(server)
-		var converted runtimeacp.MCPServer
-		_ = json.Unmarshal(raw, &converted)
-		state.MCPServers = append(state.MCPServers, converted)
-	}
-	for _, option := range prompt.Settings.ConfigOptions {
-		var value string
-		if json.Unmarshal(option.CurrentValue, &value) == nil {
-			state.Config[option.ConfigID] = value
-		}
-	}
 	snapshot := *state
 	snapshot.Session = cloneSession(state.Session)
 	snapshot.transcript = cloneTranscript(state.transcript)
 	b.mu.Unlock()
+	// Keep credentials, instructions and roots confined to the invocation.
+	snapshot.AdditionalDirectories = cloneStrings(prompt.Settings.AdditionalDirectories)
+	if system := prompt.Settings.SystemPrompt; system != nil {
+		snapshot.SystemPrompt, snapshot.SystemPromptMode = system.Text, system.Mode
+	}
+	for _, server := range prompt.Settings.MCPServers {
+		raw, _ := json.Marshal(server)
+		var converted runtimeacp.MCPServer
+		_ = json.Unmarshal(raw, &converted)
+		snapshot.MCPServers = append(snapshot.MCPServers, converted)
+	}
+	for _, option := range prompt.Settings.ConfigOptions {
+		var value string
+		if json.Unmarshal(option.CurrentValue, &value) == nil {
+			snapshot.Config[option.ConfigID] = value
+		}
+	}
 	prepared, stage, err := preparePromptResources(ctx, params, b.spec.PromptResourceLimits, b.spec.PromptResourceTempDir, b.promptResourceCleanupHook)
 	if err != nil {
-		return "", &acp.RPCError{Code: -32000, Message: "Prompt resource preparation failed"}
+		return "", &acp.RPCError{Code: -32603, Message: "Prompt resource preparation failed"}
 	}
 	if stage != nil {
 		defer func() {
 			if stage.cleanup() != nil {
 				reason = ""
-				rpcErr = &acp.RPCError{Code: -32000, Message: "Prompt resource cleanup failed"}
+				rpcErr = &acp.RPCError{Code: -32603, Message: "Prompt resource cleanup failed"}
 			}
 		}()
 	}
@@ -105,18 +108,18 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		stageDir = stage.dir
 		snapshot.AdditionalDirectories = append(snapshot.AdditionalDirectories, stage.dir)
 		if err := stage.verify(); err != nil {
-			return "", &acp.RPCError{Code: -32000, Message: "Prompt resource verification failed"}
+			return "", &acp.RPCError{Code: -32603, Message: "Prompt resource verification failed"}
 		}
 	}
 	redactor := newPromptResourceRedactor(prepared, stageDir)
 	prepared = b.promptParamsForSession(&snapshot, prepared)
 	command, err := b.spec.BuildPrompt(snapshot.Session, prepared)
 	if err != nil {
-		return "", invalidParams("build prompt command", redactor.RedactFinal(err.Error()))
+		return "", invalidParams("invalid provider prompt configuration", nil)
 	}
 	if stage != nil {
 		if err := stage.verify(); err != nil {
-			return "", &acp.RPCError{Code: -32000, Message: "Prompt resource verification failed"}
+			return "", &acp.RPCError{Code: -32603, Message: "Prompt resource verification failed"}
 		}
 	}
 	if ctx.Err() != nil {
@@ -132,13 +135,13 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 	}()
 	terminalID := prompt.MessageID + "/terminal"
 	if err := turn.StartTerminal(terminalID, "Run agent", command.Dir, stop); err != nil {
-		return "", &acp.RPCError{Code: -32000, Message: "Terminal announcement failed"}
+		return "", &acp.RPCError{Code: -32603, Message: "Terminal announcement failed"}
 	}
 	var terminalCode *int64
 	defer func() { _ = turn.ExitTerminal(terminalID, terminalCode, nil) }()
 	wrapper := prompt.MessageID + "/command"
-	if err := turn.ToolCall(v2.ToolCallUpdate{ToolCallID: wrapper, Title: sdk.PatchSet("Run agent"), Kind: sdk.PatchSet("execute"), Status: sdk.PatchSet("in_progress"), Content: sdk.PatchSet([]json.RawMessage{json.RawMessage(fmt.Sprintf(`{"type":"terminal","terminalId":%q}`, terminalID))})}); err != nil {
-		return "", &acp.RPCError{Code: -32000, Message: "Tool update failed"}
+	if err := turn.CancellableTool(v2.ToolCallUpdate{ToolCallID: wrapper, Title: sdk.PatchSet("Run agent"), Kind: sdk.PatchSet("execute"), Status: sdk.PatchSet("in_progress"), Content: sdk.PatchSet([]json.RawMessage{json.RawMessage(fmt.Sprintf(`{"type":"terminal","terminalId":%q}`, terminalID))})}, stop); err != nil {
+		return "", &acp.RPCError{Code: -32603, Message: "Tool update failed"}
 	}
 	parser := b.newStreamParser(snapshot.Session, prepared)
 	var transcript strings.Builder
@@ -225,22 +228,22 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return "", nil
+	}
 	if err != nil {
 		if b.authRequired(result, err) {
 			return "", authRequired(nil)
 		}
-		return "", &acp.RPCError{Code: -32000, Message: "Prompt command failed"}
-	}
-	if ctx.Err() != nil {
-		return "", nil
+		return "", &acp.RPCError{Code: -32603, Message: "Prompt command failed"}
 	}
 	if stage != nil {
 		if err := stage.cleanup(); err != nil {
-			return "", &acp.RPCError{Code: -32000, Message: "Prompt resource cleanup failed"}
+			return "", &acp.RPCError{Code: -32603, Message: "Prompt resource cleanup failed"}
 		}
 	}
 	if err := turn.ToolCall(v2.ToolCallUpdate{ToolCallID: wrapper, Status: sdk.PatchSet("completed")}); err != nil {
-		return "", &acp.RPCError{Code: -32000, Message: "Tool completion failed"}
+		return "", &acp.RPCError{Code: -32603, Message: "Tool completion failed"}
 	}
 	b.mu.Lock()
 	if ctx.Err() == nil {
@@ -284,7 +287,7 @@ func emitV2StreamEvents(ctx context.Context, turn *v2.Turn, prefix string, event
 				}
 				options = append(options, v2.PermissionOption{OptionID: option.OptionID, Name: option.Name, Kind: option.Kind})
 			}
-			decision, err := turn.RequestPermission(v2.PermissionRequest{Title: req.Title, ToolCall: &call, Options: options})
+			decision, err := turn.RequestPermissionContext(ctx, v2.PermissionRequest{Title: req.Title, ToolCall: &call, Options: options})
 			if err != nil {
 				return err
 			}
@@ -301,6 +304,35 @@ func emitV2StreamEvents(ctx context.Context, turn *v2.Turn, prefix string, event
 			content, _ := update["content"].(map[string]any)
 			text, _ := content["text"].(string)
 			if err := turn.Text(text); err != nil {
+				return err
+			}
+		case "agent_thought_chunk":
+			content, _ := update["content"].(map[string]any)
+			text, _ := content["text"].(string)
+			key, _ := update["messageId"].(string)
+			if text != "" {
+				if err := turn.Thought(key, text); err != nil {
+					return err
+				}
+			}
+		case "usage_update":
+			used, u := update["used"].(int)
+			size, s := update["size"].(int)
+			if u && s && used >= 0 && size >= 0 {
+				if err := turn.Usage(uint64(used), uint64(size)); err != nil {
+					return err
+				}
+			}
+		case "plan":
+			raw, err := json.Marshal(update["entries"])
+			if err != nil {
+				return err
+			}
+			var entries []v2.PlanEntry
+			if err := json.Unmarshal(raw, &entries); err != nil {
+				return err
+			}
+			if err := turn.Plan(prefix+"/plan", entries); err != nil {
 				return err
 			}
 		case "tool_call", "tool_call_update":
@@ -333,7 +365,6 @@ func emitV2StreamEvents(ctx context.Context, turn *v2.Turn, prefix string, event
 			if err := turn.ToolCall(call); err != nil {
 				return err
 			}
-			// Usage and thought events have no baseline v2 projection in this bridge.
 		}
 	}
 	return nil

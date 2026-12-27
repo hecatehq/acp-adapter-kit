@@ -21,6 +21,9 @@ func TestTerminalCancelBoundedReplayAndExit(t *testing.T) {
 		if err := turn.StartTerminal("term", "fixture", p.Cwd, stop); err != nil {
 			panic(err)
 		}
+		if err := turn.TerminalSize("term", 80, 24); err != nil {
+			panic(err)
+		}
 		if err := turn.TerminalOutput("term", bytes.Repeat([]byte{0xff}, v2.TerminalOutputLimit+1)); err != nil {
 			panic(err)
 		}
@@ -58,6 +61,7 @@ func TestTerminalCancelBoundedReplayAndExit(t *testing.T) {
 				Output struct {
 					Data string `json:"data"`
 				} `json:"output"`
+				Size struct{ Cols, Rows uint32 }
 				Exit json.RawMessage `json:"exitStatus"`
 				Caps map[string]any  `json:"capabilities"`
 			} `json:"update"`
@@ -70,6 +74,9 @@ func TestTerminalCancelBoundedReplayAndExit(t *testing.T) {
 		raw, err := base64.StdEncoding.DecodeString(p.Update.Output.Data)
 		if err != nil || len(raw) != v2.TerminalOutputLimit || !bytes.Equal(raw, bytes.Repeat([]byte{0xff}, v2.TerminalOutputLimit)) {
 			t.Fatal("terminal snapshot not bounded or byte-preserving")
+		}
+		if p.Update.Size.Cols != 80 || p.Update.Size.Rows != 24 {
+			t.Fatal("terminal size lost")
 		}
 		if string(p.Update.Exit) != "{}" || len(p.Update.Caps) != 0 {
 			t.Fatal("terminal exit/capabilities not retained")

@@ -91,10 +91,24 @@ type NotificationHandler func(params json.RawMessage) error
 type SequencedNotificationHandler func(sequence uint64, params json.RawMessage) error
 
 type MethodContext struct {
-	sequence uint64
-	conn     *connection
-	ctx      context.Context
+	id            json.RawMessage
+	version       uint16
+	afterResponse []func()
+	sequence      uint64
+	conn          *connection
+	ctx           context.Context
 }
+
+// AfterResponse registers a short nonblocking callback to run after this
+// method's successful response is written. Use ConnectionContext for work
+// scheduled by the callback. Registration belongs to the method handler.
+func (c *MethodContext) AfterResponse(fn func()) {
+	c.afterResponse = append(c.afterResponse, fn)
+}
+
+// RequestID is the exact ID of the incoming request. It scopes any
+// request-bound interaction to this connection and handler lifetime.
+func (c *MethodContext) RequestID() json.RawMessage { return append(json.RawMessage(nil), c.id...) }
 
 // Sequence is this method's receipt order on the connection. Sequenced
 // notifications share the same ordering, independently of handler scheduling.
@@ -155,6 +169,21 @@ func (c *MethodContext) RequestContext(ctx context.Context, method string, param
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
+	}
+	if c.version == 2 {
+		// Reserve one cancellation queue slot per visible v2 request. Each
+		// subsequent write flushes cancelled IDs before publishing a new request.
+		select {
+		case c.conn.v2Slots <- struct{}{}:
+			defer func() { <-c.conn.v2Slots }()
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-c.ConnectionContext().Done():
+			return nil, nil, context.Canceled
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 	}
 	id, resultCh, err := c.conn.registerRequest()
 	if err != nil {
@@ -300,6 +329,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		protocolRouting:  s.protocols != nil,
 		encoder:          json.NewEncoder(output),
 		bestEffortWrites: make(chan any, outboundWriteQueueSize),
+		v2Slots:          make(chan struct{}, outboundWriteQueueSize),
 		pending:          map[string]chan clientResponse{},
 		queued:           map[string]struct{}{},
 		active:           map[string]context.CancelFunc{},
@@ -317,6 +347,23 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		default:
 		}
 	}
+	dispatch := func(req request) {
+		ctx, finish := conn.beginInboundRequest(req.ID)
+		defer finish()
+		ctx.sequence = req.sequence
+		ctx.version = req.protocolVersion
+		if req.ID != nil {
+			ctx.id = *req.ID
+		}
+		reply := req.server.handle(ctx, req)
+		if err := conn.write(reply); err != nil {
+			sendHandlerErr(err)
+		} else if reply.Error == nil {
+			for _, fn := range ctx.afterResponse {
+				fn()
+			}
+		}
+	}
 	methods := newMethodQueue()
 	methodsDone := make(chan struct{})
 	go func() {
@@ -326,10 +373,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 			if !ok {
 				return
 			}
-			ctx, finish := conn.beginInboundRequest(req.ID)
-			ctx.sequence = req.sequence
-			sendHandlerErr(conn.write(req.server.handle(ctx, req)))
-			finish()
+			dispatch(req)
 		}
 	}()
 	var concurrent sync.WaitGroup
@@ -337,10 +381,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		concurrent.Add(1)
 		go func() {
 			defer concurrent.Done()
-			ctx, finish := conn.beginInboundRequest(req.ID)
-			ctx.sequence = req.sequence
-			sendHandlerErr(conn.write(req.server.handle(ctx, req)))
-			finish()
+			dispatch(req)
 		}()
 	}
 	waitForHandlers := func() error {
@@ -689,6 +730,7 @@ func sessionCapabilitiesFromInfo(info AdapterInfo) *sessionCapabilities {
 }
 
 type connection struct {
+	v2Slots          chan struct{}
 	protocolRouting  bool
 	scanner          *bufio.Scanner
 	encoder          *json.Encoder

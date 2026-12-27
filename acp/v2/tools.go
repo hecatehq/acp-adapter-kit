@@ -1,6 +1,7 @@
 package v2
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -33,23 +34,43 @@ type ToolCallLocation struct {
 }
 
 type toolSnapshot struct {
-	owner   string
-	fields  map[string]json.RawMessage
-	content []json.RawMessage
+	cancel        context.CancelFunc
+	userCancelled bool
+	owner         string
+	fields        map[string]json.RawMessage
+	content       []json.RawMessage
 }
 
 type historyEntry struct {
+	child    *managedSession
+	timeline *timelineItem
 	message  *messageSnapshot
 	tool     *toolSnapshot
 	terminal *terminalSnapshot
 }
 
 func (entry historyEntry) replayLocked(session *managedSession) error {
+	if entry.child != nil {
+		return entry.child.replayChildLocked(session)
+	}
+	if entry.timeline != nil {
+		if entry.timeline.update == nil {
+			return nil
+		}
+		return session.sendLocked(entry.timeline.update)
+	}
 	if entry.terminal != nil {
 		return session.sendLocked(entry.terminal.snapshot())
 	}
 	if entry.message != nil {
-		return session.sendLocked(entry.message.replaySnapshot())
+		msg := entry.message
+		if msg.text != nil && msg.text.Len() > textChunkLimit {
+			if err := session.sendLocked(messageSnapshot{MessageID: msg.MessageID, SessionUpdate: msg.SessionUpdate, Content: []json.RawMessage{}}); err != nil {
+				return err
+			}
+			return session.sendTextLocked(msg.SessionUpdate+"_chunk", msg.MessageID, msg.text.String())
+		}
+		return session.sendLocked(msg.replaySnapshot())
 	}
 	// _meta is itself a merge patch. Reset first so a receiver retaining an older
 	// view cannot keep keys that were deleted while disconnected.
@@ -91,7 +112,27 @@ func (turn *Turn) ToolCall(update ToolCallUpdate) error {
 	return turn.toolCallLocked(raw)
 }
 
-func (turn *Turn) toolCallLocked(raw json.RawMessage) error {
+// CancellableTool advertises cancellation for exactly this operation. The
+// callback must signal cancellation without blocking. The handler owns drain
+// and reports the final status, which may race the cancellation request.
+func (turn *Turn) CancellableTool(update ToolCallUpdate, cancel context.CancelFunc) error {
+	if cancel == nil {
+		return errors.New("missing cancellation callback")
+	}
+	raw, err := json.Marshal(update)
+	if err != nil {
+		return err
+	}
+	turn.session.mu.Lock()
+	defer turn.session.mu.Unlock()
+	if err := turn.checkLocked(); err != nil {
+		return err
+	}
+	return turn.applyToolLocked(raw, cancel)
+}
+
+func (turn *Turn) toolCallLocked(raw json.RawMessage) error { return turn.applyToolLocked(raw, nil) }
+func (turn *Turn) applyToolLocked(raw json.RawMessage, cancel context.CancelFunc) error {
 	var patch map[string]json.RawMessage
 	if json.Unmarshal(raw, &patch) != nil || patch == nil {
 		return errors.New("tool update must be an object")
@@ -168,7 +209,7 @@ func (turn *Turn) toolCallLocked(raw json.RawMessage) error {
 				return errors.New("tool capabilities must be an object")
 			}
 			if presentValue(caps["cancel"]) {
-				return errors.New("tool cancellation capability is not supported")
+				return errors.New("use CancellableTool to advertise cancellation")
 			}
 			fields[k] = v
 		case "_meta":
@@ -205,6 +246,23 @@ func (turn *Turn) toolCallLocked(raw json.RawMessage) error {
 	if (previous != "pending" && status == "pending") || (finalToolStatus(previous) && status != previous) {
 		return errors.New("invalid tool status transition")
 	}
+	if cancel != nil {
+		if finalToolStatus(status) {
+			return errors.New("cannot attach cancellation to finished tool")
+		}
+		caps := decodeObject(fields["capabilities"])
+		if caps == nil {
+			caps = map[string]json.RawMessage{}
+		}
+		caps["cancel"] = json.RawMessage(`{}`)
+		fields["capabilities"], _ = json.Marshal(caps)
+		patch["capabilities"] = fields["capabilities"]
+	} else if old != nil && old.cancel != nil && finalToolStatus(status) {
+		caps := decodeObject(fields["capabilities"])
+		delete(caps, "cancel")
+		fields["capabilities"], _ = json.Marshal(caps)
+		patch["capabilities"] = fields["capabilities"]
+	}
 	if old == nil {
 		old = &toolSnapshot{owner: turn.toolOwner}
 		if turn.session.tools == nil {
@@ -213,6 +271,9 @@ func (turn *Turn) toolCallLocked(raw json.RawMessage) error {
 		turn.session.tools[id] = old
 		turn.ownedTools = append(turn.ownedTools, old)
 		turn.session.history = append(turn.session.history, historyEntry{tool: old})
+	}
+	if _, ok := patch["capabilities"]; ok {
+		old.cancel = cancel
 	}
 	old.fields = fields
 	old.content = content
@@ -318,8 +379,11 @@ func (turn *Turn) finalizeToolsLocked(cancelled bool) {
 		if finalToolStatus(current) {
 			continue
 		}
-		tool.fields["status"], _ = json.Marshal(status)
-		_ = turn.session.sendLocked(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": tool.fields["toolCallId"], "status": status})
+		outcome := status
+		if tool.userCancelled {
+			outcome = "cancelled"
+		}
+		tool.finishLocked(turn.session, outcome)
 	}
 }
 

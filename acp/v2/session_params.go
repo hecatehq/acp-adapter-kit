@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 
 	"github.com/hecatehq/acp-adapter-kit/acp"
 )
@@ -62,7 +63,7 @@ func sessionSetupFields(raw json.RawMessage) (map[string]json.RawMessage, *acp.R
 		return nil, rpcErr
 	}
 	cwd, valid := requiredString(fields, "cwd")
-	if !valid || !filepath.IsAbs(cwd) {
+	if !valid || !filepath.IsAbs(cwd) || strings.ContainsRune(cwd, 0) {
 		return nil, invalidParams("cwd must be an absolute path")
 	}
 	if presentValue(fields["configOptions"]) {
@@ -83,9 +84,6 @@ func sessionSetupFields(raw json.RawMessage) (map[string]json.RawMessage, *acp.R
 				return nil, invalidParams("unsupported or malformed initial config value")
 			}
 		}
-	}
-	if presentValue(fields["systemPrompt"]) {
-		return nil, invalidParams("systemPrompt is not supported by this session manager")
 	}
 	return fields, nil
 }
