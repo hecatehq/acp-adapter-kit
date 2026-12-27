@@ -63,8 +63,8 @@ func (t *terminalSnapshot) snapshot() map[string]any {
 // TerminalSize reports an observed size in character cells. It does not
 // authorize a client to control the process.
 func (turn *Turn) TerminalSize(id string, cols, rows uint32) error {
-	if cols == 0 || rows == 0 {
-		return errors.New("terminal dimensions must be positive")
+	if cols == 0 || rows == 0 || cols > 65535 || rows > 65535 {
+		return errors.New("terminal dimensions must be between 1 and 65535")
 	}
 	return turn.publish(func(s *managedSession) (map[string]any, error) {
 		t := s.terminals[id]

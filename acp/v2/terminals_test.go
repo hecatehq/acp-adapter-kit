@@ -21,6 +21,14 @@ func TestTerminalCancelBoundedReplayAndExit(t *testing.T) {
 		if err := turn.StartTerminal("term", "fixture", p.Cwd, stop); err != nil {
 			panic(err)
 		}
+		for _, invalid := range [][2]uint32{{0, 1}, {1, 0}, {1 << 16, 1}, {1, 1 << 16}} {
+			if err := turn.TerminalSize("term", invalid[0], invalid[1]); err == nil {
+				t.Errorf("accepted out-of-schema size %v", invalid)
+			}
+		}
+		if err := turn.TerminalSize("term", 65535, 65535); err != nil {
+			t.Error(err)
+		}
 		if err := turn.TerminalSize("term", 80, 24); err != nil {
 			panic(err)
 		}

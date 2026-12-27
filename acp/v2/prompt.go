@@ -159,6 +159,20 @@ func (turn *Turn) checkLocked() error {
 	return turn.batch.ctx.Err()
 }
 
+// EndMessage ends the current assistant message without emitting an empty
+// one. The next Text call will start a new message with its own stable ID.
+// Previously sent chunks keep their original identity and replay snapshot.
+func (turn *Turn) EndMessage() error {
+	turn.session.mu.Lock()
+	defer turn.session.mu.Unlock()
+	if err := turn.checkLocked(); err != nil {
+		return err
+	}
+	turn.messageID = ""
+	turn.text = nil
+	return nil
+}
+
 // Text appends to this invocation's agent message and retains its full snapshot
 // for replay. Chunk delivery and retained snapshots use the same message ID.
 func (turn *Turn) Text(text string) error {
