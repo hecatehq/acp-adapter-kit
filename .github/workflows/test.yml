@@ -14,13 +14,25 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check formatting
-        run: test -z "$(gofmt -l $(go list -f '{{.Dir}}' ./...))"
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
       - name: Vet
         run: go vet ./...
       - name: Test
         run: go test ./...
       - name: Race test
         run: go test -race ./...
+      - name: Check ACP v2 wire payloads against schema-v2.0.0-beta.9
+        run: |
+          export ACP_V2_SCHEMA="$RUNNER_TEMP/acp-v2-schema.json"
+          curl --fail --silent --show-error --retry 3 --max-time 45 \
+            https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd/schema/v2/schema.json \
+            --output "$ACP_V2_SCHEMA"
+          go test -count=1 -race -run '^TestPublishedV2Schema$' ./acp/v2
 
   windows:
     runs-on: windows-latest
