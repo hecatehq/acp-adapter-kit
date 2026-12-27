@@ -124,3 +124,17 @@ func (s *managedSession) sendToolLocked(patch map[string]json.RawMessage, chunks
 	}
 	return nil
 }
+
+// Check snapshots without a chunked representation before admitting their
+// side effects. Optional reserve covers fields added later, such as a
+// terminal's retained output. The transport escapes HTML when encoding.
+func checkUpdateSize(update any, reserve int) error {
+	raw, err := json.Marshal(update)
+	if err != nil {
+		return err
+	}
+	if len(raw)+reserve > maxBlockBytes {
+		return errors.New("session update exceeds the message limit")
+	}
+	return nil
+}

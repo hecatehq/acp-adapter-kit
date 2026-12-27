@@ -131,6 +131,13 @@ func (turn *Turn) delegate(title, instruction string, background bool, run func(
 		id = newMessageID()
 	}
 	child.info.SessionID = id
+	announcement := child.announcementLocked(true)
+	if err := checkUpdateSize(announcement, 0); err != nil {
+		m.mu.Unlock()
+		cancel()
+		s.mu.Unlock()
+		return "", err
+	}
 	m.sessions[id] = child
 	m.mu.Unlock()
 	s.children = append(s.children, child)
@@ -139,7 +146,7 @@ func (turn *Turn) delegate(title, instruction string, background bool, run func(
 	c.mu.Lock()
 	c.batches[id] = batch
 	c.mu.Unlock()
-	err := s.sendLocked(child.announcementLocked(true))
+	err := s.sendLocked(announcement)
 	if err == nil {
 		err = child.sendLocked(child.state)
 	}

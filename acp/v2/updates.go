@@ -83,6 +83,10 @@ func (turn *Turn) MarkdownPlan(id, content, path string) error {
 }
 
 func (turn *Turn) plan(id string, plan map[string]any) error {
+	update := map[string]any{"sessionUpdate": "plan_update", "plan": plan}
+	if err := checkUpdateSize(update, 0); err != nil {
+		return err
+	}
 	return turn.publish(func(s *managedSession) (map[string]any, error) {
 		if s.plans == nil {
 			s.plans = map[string]*timelineItem{}
@@ -95,7 +99,7 @@ func (turn *Turn) plan(id string, plan map[string]any) error {
 		} else if item.update == nil {
 			return nil, errors.New("plan ID has been removed")
 		}
-		item.update = map[string]any{"sessionUpdate": "plan_update", "plan": plan}
+		item.update = update
 		return item.update, nil
 	})
 }
@@ -113,7 +117,8 @@ func (turn *Turn) RemovePlan(id string) error {
 // Notice is a live-only advisory. It never becomes part of a transcript.
 func (turn *Turn) Notice(severity, title, description string) error {
 	return turn.publish(func(*managedSession) (map[string]any, error) {
-		return map[string]any{"sessionUpdate": "notice", "severity": severity, "title": title, "description": description}, nil
+		update := map[string]any{"sessionUpdate": "notice", "severity": severity, "title": title, "description": description}
+		return update, checkUpdateSize(update, 0)
 	})
 }
 
@@ -132,8 +137,8 @@ func (turn *Turn) Compaction(id, status, detail string) error {
 		} else if item != nil && item.update["error"] != nil {
 			statusUpdate["error"] = item.update["error"]
 		}
-		if raw, err := json.Marshal(statusUpdate); err != nil || len(raw) > maxBlockBytes {
-			return nil, errors.New("compaction metadata exceeds the message limit")
+		if err := checkUpdateSize(statusUpdate, 0); err != nil {
+			return nil, err
 		}
 		if item == nil {
 			item = &timelineItem{}

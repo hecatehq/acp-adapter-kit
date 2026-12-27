@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	sdk "github.com/coder/acp-go-sdk"
@@ -270,6 +271,90 @@ func TestStreamedReplacementAndIndivisibleBlocks(t *testing.T) {
 		}
 		if count != 16 {
 			t.Fatalf("got %d items", count)
+		}
+	}
+}
+
+// JSON escaping expands this value beyond the wire limit. Rejection must
+// happen before an ID is published, a callback starts or a snapshot changes.
+func TestOversizedUpdatesDoNotStartWorkOrPoisonReplay(t *testing.T) {
+	large := strings.Repeat("<", 180000)
+	var invoked atomic.Bool
+	child := func(context.Context, *v2.Turn) error { invoked.Store(true); return nil }
+	manager, err := v2.NewSessionManager(func(ctx context.Context, p v2.Prompt, turn *v2.Turn) (string, *acp.RPCError) {
+		if id, err := turn.Subagent(large, "check", child); err == nil || id != "" {
+			t.Error("oversized child registered")
+		}
+		if id, err := turn.BackgroundSubagent(large, "check", child); err == nil || id != "" {
+			t.Error("oversized background child registered")
+		}
+		if err := turn.MarkdownPlan("plan", "original", ""); err != nil {
+			t.Error(err)
+		}
+		if err := turn.MarkdownPlan("plan", large, ""); err == nil {
+			t.Error("oversized plan replaced the current plan")
+		}
+		if err := turn.Notice("warning", "Check", large); err == nil {
+			t.Error("oversized notice accepted")
+		}
+		if err := turn.StartTerminal("bad", large, p.Cwd, nil); err == nil {
+			t.Error("oversized terminal registered")
+		}
+		if err := turn.BackgroundTerminal("bad-bg", large, p.Cwd, func(context.Context, func([]byte) error) (*int64, *string) { invoked.Store(true); return nil, nil }); err == nil {
+			t.Error("oversized background terminal started")
+		}
+		if err := turn.StartTerminal("ok", "check", p.Cwd, nil); err != nil {
+			t.Error(err)
+		}
+		if err := turn.ExitTerminal("ok", nil, &large); err == nil {
+			t.Error("oversized exit signal accepted")
+		}
+		if err := turn.ExitTerminal("ok", nil, nil); err != nil {
+			t.Error(err)
+		}
+		return "", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := sessionClient(t, manager)
+	cwd := t.TempDir()
+	id := newSession(t, c, cwd)
+	_, first := submit(t, c, "input", id, "go", "")
+	live := append(first, awaitState(t, c, id, cwd, "idle", "end_turn")...)
+	replay := sessionRequest(t, c, "replay", "session/resume", map[string]any{"sessionId": id, "cwd": cwd, "replayFrom": map[string]string{"type": "start"}})
+	if invoked.Load() {
+		t.Fatal("rejected child or terminal callback ran")
+	}
+	for _, frames := range [][]acptest.Response{live, replay} {
+		var original bool
+		for _, r := range frames {
+			if len(r.Params) >= acp.MaxMessageBytes-64 {
+				t.Fatal("oversized update")
+			}
+			if r.Method != "session/update" {
+				continue
+			}
+			var p struct {
+				Update struct {
+					SessionUpdate, TerminalID string
+					Plan                      struct{ Content string }
+				}
+			}
+			r.ParamsInto(t, &p)
+			switch p.Update.SessionUpdate {
+			case "subagent_update", "session_message", "notice":
+				t.Fatalf("unexpected %s", p.Update.SessionUpdate)
+			case "terminal_update":
+				if p.Update.TerminalID != "ok" {
+					t.Fatalf("retained terminal %s", p.Update.TerminalID)
+				}
+			case "plan_update":
+				original = p.Update.Plan.Content == "original"
+			}
+		}
+		if !original {
+			t.Fatal("lost original plan")
 		}
 	}
 }

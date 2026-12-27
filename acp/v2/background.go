@@ -150,6 +150,10 @@ func (turn *Turn) BackgroundTerminal(id, command, cwd string, run func(context.C
 	}
 	ctx, cancel := context.WithCancel(s.owner.ctx)
 	term := &terminalSnapshot{owner: newMessageID(), id: id, command: command, cwd: cwd, cancel: cancel}
+	if err := term.checkSize(); err != nil {
+		cancel()
+		return err
+	}
 	s.terminals[id] = term
 	ref, _ := json.Marshal(map[string]string{"type": "terminal", "terminalId": id})
 	work := &backgroundWork{reference: ref, cancel: cancel, entry: historyEntry{terminal: term}}
@@ -172,7 +176,10 @@ func (turn *Turn) BackgroundTerminal(id, command, cwd string, run func(context.C
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			_ = term.exitLocked(s, code, signal)
+			if err := term.exitLocked(s, code, signal); err != nil && term.exit == nil {
+				// An unrepresentable signal must not leave the terminal live.
+				_ = term.exitLocked(s, code, nil)
+			}
 			work.removeLocked(s)
 		}()
 		code, signal = run(ctx, func(data []byte) error {
