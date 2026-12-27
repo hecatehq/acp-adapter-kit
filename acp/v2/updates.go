@@ -3,13 +3,17 @@ package v2
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
 // timelineItem keeps an entity at its first position while its snapshot changes.
-type timelineItem struct{ update map[string]any }
+type timelineItem struct {
+	update  map[string]any
+	summary []json.RawMessage
+}
 
 func (turn *Turn) publish(apply func(*managedSession) (map[string]any, error)) error {
 	s := turn.session
@@ -119,22 +123,57 @@ func (turn *Turn) Compaction(id, status, detail string) error {
 			s.compactions = map[string]*timelineItem{}
 		}
 		item := s.compactions[id]
-		if item == nil {
-			item = &timelineItem{update: map[string]any{"sessionUpdate": "compaction_update", "compactionId": id, "summary": []json.RawMessage{}}}
-			s.compactions[id] = item
-			s.history = append(s.history, historyEntry{timeline: item})
-		} else if item.update["status"] != "in_progress" {
+		if item != nil && item.update["status"] != "in_progress" {
 			return nil, errors.New("compaction already finished")
 		}
-		item.update["status"] = status
+		statusUpdate := map[string]any{"sessionUpdate": "compaction_update", "compactionId": id, "status": status}
 		if detail != "" {
-			item.update["error"] = detail
+			statusUpdate["error"] = detail
+		} else if item != nil && item.update["error"] != nil {
+			statusUpdate["error"] = item.update["error"]
 		}
-		return item.update, nil
+		if raw, err := json.Marshal(statusUpdate); err != nil || len(raw) > maxBlockBytes {
+			return nil, errors.New("compaction metadata exceeds the message limit")
+		}
+		if item == nil {
+			item = &timelineItem{}
+			s.compactions[id] = item
+			s.history = append(s.history, historyEntry{timeline: item})
+			statusUpdate["summary"] = []json.RawMessage{}
+		}
+		// Status patches preserve the summary already streamed to this peer.
+		item.update = statusUpdate
+		return statusUpdate, nil
 	})
 }
 
+func (item *timelineItem) replayLocked(s *managedSession) error {
+	if item.update["sessionUpdate"] != "compaction_update" {
+		return s.sendLocked(item.update)
+	}
+	snapshot := maps.Clone(item.update)
+	if !largeBlocks(item.summary) {
+		snapshot["summary"] = append([]json.RawMessage{}, item.summary...)
+		if raw, err := json.Marshal(snapshot); err == nil && len(raw) <= maxBlockBytes {
+			return s.sendLocked(snapshot)
+		}
+	}
+	snapshot["summary"] = []json.RawMessage{}
+	if err := s.sendLocked(snapshot); err != nil {
+		return err
+	}
+	for _, block := range item.summary {
+		if err := s.sendLocked(map[string]any{"sessionUpdate": "compaction_summary_chunk", "compactionId": snapshot["compactionId"], "content": block}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (turn *Turn) CompactionChunk(id string, content json.RawMessage) error {
+	if !fitsBlock(id, content) {
+		return errors.New("compaction content exceeds the message limit")
+	}
 	if !validOutputContent(content) {
 		return errors.New("invalid compaction summary")
 	}
@@ -144,7 +183,7 @@ func (turn *Turn) CompactionChunk(id string, content json.RawMessage) error {
 		if item == nil || item.update["status"] != "in_progress" {
 			return nil, errors.New("compaction is not in progress")
 		}
-		item.update["summary"] = append(item.update["summary"].([]json.RawMessage), block)
+		item.summary = append(item.summary, block)
 		return map[string]any{"sessionUpdate": "compaction_summary_chunk", "compactionId": id, "content": block}, nil
 	})
 }

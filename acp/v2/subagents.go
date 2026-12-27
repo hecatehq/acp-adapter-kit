@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/hecatehq/acp-adapter-kit/acp"
 )
@@ -143,9 +144,10 @@ func (turn *Turn) delegate(title, instruction string, background bool, run func(
 		err = child.sendLocked(child.state)
 	}
 	if err == nil {
-		message := map[string]any{"sessionUpdate": "session_message", "messageId": newMessageID(), "senderSessionId": s.info.SessionID, "recipientSessionId": id, "content": []map[string]string{{"type": "text", "text": instruction}}}
-		child.history = append(child.history, historyEntry{timeline: &timelineItem{update: message}})
-		err = child.sendLocked(message)
+		message := &messageSnapshot{SessionUpdate: "session_message", MessageID: newMessageID(), SenderSessionID: s.info.SessionID, RecipientSessionID: id, text: &strings.Builder{}}
+		message.text.WriteString(instruction)
+		child.history = append(child.history, historyEntry{message: message})
+		err = message.sendLocked(child, false)
 	}
 	var work *backgroundWork
 	if background && err == nil {

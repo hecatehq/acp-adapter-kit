@@ -142,10 +142,13 @@ type managedSession struct {
 }
 
 type messageSnapshot struct {
-	text          *strings.Builder
-	SessionUpdate string            `json:"sessionUpdate"`
-	MessageID     string            `json:"messageId"`
-	Content       []json.RawMessage `json:"content"`
+	text               *strings.Builder
+	chunked            bool
+	SenderSessionID    string            `json:"senderSessionId,omitempty"`
+	RecipientSessionID string            `json:"recipientSessionId,omitempty"`
+	SessionUpdate      string            `json:"sessionUpdate"`
+	MessageID          string            `json:"messageId"`
+	Content            []json.RawMessage `json:"content"`
 }
 
 type foregroundState struct {

@@ -57,20 +57,13 @@ func (entry historyEntry) replayLocked(session *managedSession) error {
 		if entry.timeline.update == nil {
 			return nil
 		}
-		return session.sendLocked(entry.timeline.update)
+		return entry.timeline.replayLocked(session)
 	}
 	if entry.terminal != nil {
 		return session.sendLocked(entry.terminal.snapshot())
 	}
 	if entry.message != nil {
-		msg := entry.message
-		if msg.text != nil && msg.text.Len() > textChunkLimit {
-			if err := session.sendLocked(messageSnapshot{MessageID: msg.MessageID, SessionUpdate: msg.SessionUpdate, Content: []json.RawMessage{}}); err != nil {
-				return err
-			}
-			return session.sendTextLocked(msg.SessionUpdate+"_chunk", msg.MessageID, msg.text.String())
-		}
-		return session.sendLocked(msg.replaySnapshot())
+		return entry.message.sendLocked(session, true)
 	}
 	// _meta is itself a merge patch. Reset first so a receiver retaining an older
 	// view cannot keep keys that were deleted while disconnected.
@@ -84,8 +77,14 @@ func (entry historyEntry) replayLocked(session *managedSession) error {
 	for k, v := range tool.fields {
 		snapshot[k] = v
 	}
-	snapshot["content"], _ = json.Marshal(tool.content)
-	return session.sendLocked(snapshot)
+	if !largeBlocks(tool.content) {
+		snapshot["content"], _ = json.Marshal(tool.content)
+		if toolFieldBytes(snapshot) <= maxBlockBytes {
+			return session.sendLocked(snapshot)
+		}
+	}
+	snapshot["content"] = json.RawMessage(`[]`)
+	return session.sendToolLocked(snapshot, tool.content)
 }
 
 func finalToolStatus(status string) bool {
@@ -263,6 +262,22 @@ func (turn *Turn) applyToolLocked(raw json.RawMessage, cancel context.CancelFunc
 		fields["capabilities"], _ = json.Marshal(caps)
 		patch["capabilities"] = fields["capabilities"]
 	}
+	// Validate the full retained state as well as this patch. Small
+	// independent patches can otherwise create an un-replayable snapshot.
+	patch["sessionUpdate"] = json.RawMessage(`"tool_call_update"`)
+	var chunks []json.RawMessage
+	if _, replaces := patch["content"]; replaces && (largeBlocks(content) || toolFieldBytes(patch) > maxBlockBytes) {
+		for _, item := range content {
+			if !fitsBlock(id, item) {
+				return errors.New("tool content exceeds the message limit")
+			}
+		}
+		chunks = content
+		patch["content"] = json.RawMessage(`[]`)
+	}
+	if toolFieldBytes(patch) > maxBlockBytes || toolFieldBytes(fields) > maxBlockBytes {
+		return errors.New("tool metadata exceeds the message limit")
+	}
 	if old == nil {
 		old = &toolSnapshot{owner: turn.toolOwner}
 		if turn.session.tools == nil {
@@ -278,12 +293,14 @@ func (turn *Turn) applyToolLocked(raw json.RawMessage, cancel context.CancelFunc
 	old.fields = fields
 	old.content = content
 	turn.session.info.UpdatedAt = time.Now().UTC()
-	patch["sessionUpdate"] = json.RawMessage(`"tool_call_update"`)
-	return turn.session.sendLocked(patch)
+	return turn.session.sendToolLocked(patch, chunks)
 }
 
 // ToolContent appends one content item without replacing earlier items.
 func (turn *Turn) ToolContent(id string, content json.RawMessage) error {
+	if !fitsBlock(id, content) {
+		return errors.New("tool content exceeds the message limit")
+	}
 	if !validToolContent(content) {
 		return errors.New("malformed tool content")
 	}

@@ -12,7 +12,8 @@ import (
 	sdk "github.com/coder/acp-go-sdk"
 )
 
-const maxMessageBytes = 1024 * 1024
+// MaxMessageBytes is the stdio frame limit, including its terminating newline.
+const MaxMessageBytes = 1024 * 1024
 
 const outboundWriteQueueSize = 16
 
@@ -323,7 +324,7 @@ func (s *Server) Serve(input io.Reader, output io.Writer) error {
 		s.cleanupConnection()
 	}()
 	scanner := bufio.NewScanner(input)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxMessageBytes)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxMessageBytes)
 	conn := &connection{
 		scanner:          scanner,
 		protocolRouting:  s.protocols != nil,
