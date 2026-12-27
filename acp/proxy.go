@@ -32,8 +32,8 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Keep one write in flight so display backpressure does not prevent
-	// concurrent client cancellation or responses to runtime requests.
+	// Allow client replies and cancellation to reach the runtime even when
+	// the display is blocked and local error responses are waiting.
 	display := newProxyDisplay(output)
 	defer func() {
 		if err := display.stop(); result == nil {
@@ -66,7 +66,7 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 		// a full replay before it reads the next call. Buffer only one input frame.
 		incoming := client
 		runtimeFrames := upstream
-		if display.pending != nil {
+		if display.outstanding != 0 {
 			runtimeFrames = nil
 		}
 		var send chan json.RawMessage
@@ -77,11 +77,13 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-display.pending:
-			display.pending = nil
+		case err := <-display.results:
 			if err != nil {
+				// The writer exits on its first failure and cannot flush the queue.
+				display.outstanding = 0
 				return err
 			}
+			display.outstanding--
 		case <-drain:
 			return errors.New("ACP runtime did not finish after client EOF")
 		case err := <-writeErr:
@@ -106,7 +108,7 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 				if !errors.As(frame.err, &parseErr) {
 					return frame.err
 				}
-				if err := display.reply(ctx, errorResponse(nil, -32700, "Parse error", nil)); err != nil {
+				if err := display.reply(errorResponse(nil, -32700, "Parse error", nil)); err != nil {
 					return err
 				}
 				continue
@@ -114,7 +116,7 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 			msg := frame.msg
 			forward, rpcErr := state.receiveClient(&msg)
 			if rpcErr != nil {
-				if err := display.reply(ctx, response{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr}); err != nil {
+				if err := display.reply(response{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr}); err != nil {
 					return err
 				}
 				continue
@@ -126,7 +128,7 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 				runtime, err := open(ctx)
 				if err != nil || runtime == nil {
 					state.initializing = nil
-					if err := display.reply(ctx, errorResponse(msg.ID, -32603, "Unable to start ACP runtime", nil)); err != nil {
+					if err := display.reply(errorResponse(msg.ID, -32603, "Unable to start ACP runtime", nil)); err != nil {
 						return err
 					}
 					continue
@@ -150,7 +152,9 @@ func ServeProtocolProxy(ctx context.Context, input io.Reader, output io.Writer, 
 			}
 			// Preserve opaque fields, exact integer spellings and byte-for-byte
 			// frame size. json.Encoder would expand HTML characters past the cap.
-			display.send(msg.raw)
+			if err := display.send(msg.raw); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -299,63 +303,80 @@ func sameProxyID(a, b json.RawMessage) bool {
 	return x == y && nx == ny
 }
 
-// The event loop sends the next runtime frame only after consuming the
-// previous write result. Local protocol errors use the same ordered writer.
+// Only the event loop changes outstanding. Reading more client frames must
+// never wait for the display, even if a local error follows a runtime update.
+// Charge queued, in-flight and completed but unconsumed writes to one bound.
 type proxyDisplay struct {
-	output  io.Writer
-	jobs    chan json.RawMessage
-	results chan error
-	pending <-chan error
+	output      io.Writer
+	jobs        chan json.RawMessage
+	results     chan error
+	outstanding int
 }
 
 func newProxyDisplay(output io.Writer) *proxyDisplay {
-	d := &proxyDisplay{output: output, jobs: make(chan json.RawMessage, 1), results: make(chan error, 1)}
+	d := &proxyDisplay{output: output, jobs: make(chan json.RawMessage, outboundWriteQueueSize), results: make(chan error, outboundWriteQueueSize)}
 	go func() {
 		for raw := range d.jobs {
-			d.results <- writeProxyFrame(output, raw)
+			err := writeProxyFrame(output, raw)
+			d.results <- err
+			if err != nil {
+				return
+			}
 		}
 	}()
 	return d
 }
 
-func (d *proxyDisplay) send(raw json.RawMessage) {
-	d.pending = d.results
-	d.jobs <- raw
-}
-
-func (d *proxyDisplay) reply(ctx context.Context, r response) error {
-	if d.pending != nil {
+func (d *proxyDisplay) send(raw json.RawMessage) error {
+	if len(raw) >= maxMessageBytes {
+		return errors.New("ACP client frame too large")
+	}
+	if d.outstanding == cap(d.jobs) {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-d.pending:
-			d.pending = nil
+		case err := <-d.results:
 			if err != nil {
+				d.outstanding = 0
 				return err
 			}
+			d.outstanding--
+		default:
+			return errors.New("ACP client output queue full")
 		}
 	}
+	d.outstanding++
+	d.jobs <- raw
+	return nil
+}
+
+func (d *proxyDisplay) reply(r response) error {
 	raw, err := json.Marshal(r)
-	if err == nil {
-		d.send(raw)
+	if err != nil {
+		return err
 	}
-	return err
+	return d.send(raw)
 }
 
 func (d *proxyDisplay) stop() error {
 	close(d.jobs)
-	if d.pending == nil {
+	if d.outstanding == 0 {
 		return nil
 	}
-	select {
-	case err := <-d.pending:
-		return err
-	case <-time.After(2 * time.Second):
-		if c, ok := d.output.(io.Closer); ok {
-			_ = c.Close()
+	drain := time.After(2 * time.Second)
+	for d.outstanding > 0 {
+		select {
+		case err := <-d.results:
+			if err != nil {
+				return err
+			}
+			d.outstanding--
+		case <-drain:
+			if c, ok := d.output.(io.Closer); ok {
+				_ = c.Close()
+			}
+			return errors.New("ACP client output stalled at shutdown")
 		}
-		return errors.New("ACP client output stalled at shutdown")
 	}
+	return nil
 }
 
 func writeProxyFrame(output io.Writer, raw json.RawMessage) error {

@@ -142,6 +142,7 @@ func TestProxyRejectsMalformedOrOversizedAgentFrames(t *testing.T) {
 }
 
 type blockedOutput struct {
+	replies bytes.Buffer
 	blocked chan struct{}
 	release chan struct{}
 }
@@ -151,7 +152,7 @@ func (o *blockedOutput) Write(b []byte) (int, error) {
 		close(o.blocked)
 		<-o.release
 	}
-	return len(b), nil
+	return o.replies.Write(b)
 }
 
 func TestProxyCancellationWhileDisplayBlocked(t *testing.T) {
@@ -164,6 +165,9 @@ func TestProxyCancellationWhileDisplayBlocked(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no display update")
 	}
+	// A parse error has to follow the blocked update without delaying
+	// the subsequent client cancellation.
+	fmt.Fprintln(client, "{")
 	fmt.Fprintln(client, proxyCancel)
 	seen := make(chan string, 1)
 	go func() { msg, _ := received.ReadString('\n'); seen <- msg }()
@@ -183,6 +187,10 @@ func TestProxyCancellationWhileDisplayBlocked(t *testing.T) {
 	agent.Close()
 	if err := <-done; err != nil || !p.closed.Load() {
 		t.Fatalf("cleanup: %v, closed=%v", err, p.closed.Load())
+	}
+	lines := strings.Split(strings.TrimSpace(output.replies.String()), "\n")
+	if len(lines) != 3 || lines[0] != proxyResult || lines[1] != proxyUpdate || !strings.Contains(lines[2], "-32700") {
+		t.Fatalf("out of order: %q", lines)
 	}
 }
 
@@ -229,5 +237,28 @@ func TestProxyPreservesNearLimitRuntimeFrames(t *testing.T) {
 	}
 	if output.String() != proxyResult+"\n"+frame+"\n" {
 		t.Fatalf("frame was rewritten (%d bytes)", output.Len())
+	}
+}
+
+func TestProxyBoundsDeferredErrors(t *testing.T) {
+	output := &blockedOutput{blocked: make(chan struct{}), release: make(chan struct{})}
+	d := newProxyDisplay(output)
+	defer func() {
+		close(output.release)
+		if err := d.stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := d.send(json.RawMessage(proxyUpdate)); err != nil {
+		t.Fatal(err)
+	}
+	<-output.blocked
+	for i := 1; i < outboundWriteQueueSize; i++ {
+		if err := d.reply(errorResponse(nil, -32700, "Parse error", nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.reply(errorResponse(nil, -32700, "Parse error", nil)); err == nil {
+		t.Fatal("unbounded output queue")
 	}
 }
