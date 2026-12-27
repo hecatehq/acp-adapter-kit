@@ -2,8 +2,10 @@ package v2
 
 import (
 	"encoding/json"
-	"math"
+	"math/big"
 	"slices"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -16,7 +18,7 @@ type formField struct {
 	Type                                     string
 	Pattern                                  json.RawMessage
 	MinLength, MaxLength, MinItems, MaxItems *uint64
-	Minimum, Maximum                         *float64
+	Minimum, Maximum                         json.RawMessage
 	Enum                                     []string
 	OneOf, AnyOf                             []formChoice
 	Items                                    json.RawMessage
@@ -42,7 +44,11 @@ func (f formSchema) valid() bool {
 			if (p.Enum != nil && len(p.Enum) == 0) || (p.OneOf != nil && !validChoices(p.OneOf)) || (p.OneOf != nil && p.Enum != nil) {
 				return false
 			}
-		case "integer", "number", "boolean":
+		case "integer", "number":
+			if p.Minimum != nil && formNumber(p.Minimum) == nil || p.Maximum != nil && formNumber(p.Maximum) == nil {
+				return false
+			}
+		case "boolean":
 		case "array":
 			var items formField
 			if json.Unmarshal(p.Items, &items) != nil {
@@ -75,6 +81,27 @@ func containsChoice(choices []formChoice, value string) bool {
 	return false
 }
 
+// Bound the mantissa and exponent before allocating an exact decimal.
+// Floating-point rounding could turn a fractional answer into an integer
+// or admit an answer on the wrong side of a form constraint.
+func formNumber(raw json.RawMessage) *big.Rat {
+	if len(raw) == 0 || len(raw) > 1024 || !json.Valid(raw) {
+		return nil
+	}
+	text := strings.TrimSpace(string(raw))
+	if i := strings.IndexAny(text, "Ee"); i >= 0 {
+		exponent, err := strconv.Atoi(text[i+1:])
+		if err != nil || exponent < -4096 || exponent > 4096 {
+			return nil
+		}
+	}
+	v, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil
+	}
+	return v
+}
+
 func (f formSchema) accepts(content map[string]json.RawMessage) bool {
 	for _, name := range f.Required {
 		if !presentValue(content[name]) {
@@ -97,8 +124,11 @@ func (f formSchema) accepts(content map[string]json.RawMessage) bool {
 				return false
 			}
 		case "number", "integer":
-			var v float64
-			if json.Unmarshal(raw, &v) != nil || p.Type == "integer" && math.Trunc(v) != v || p.Minimum != nil && v < *p.Minimum || p.Maximum != nil && v > *p.Maximum {
+			v := formNumber(raw)
+			if v == nil || p.Type == "integer" && !v.IsInt() {
+				return false
+			}
+			if p.Minimum != nil && v.Cmp(formNumber(p.Minimum)) < 0 || p.Maximum != nil && v.Cmp(formNumber(p.Maximum)) > 0 {
 				return false
 			}
 		case "boolean":

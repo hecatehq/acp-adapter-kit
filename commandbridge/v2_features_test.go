@@ -18,6 +18,7 @@ import (
 func TestV2CommandCatalogAuthAndEvents(t *testing.T) {
 	cwd, extra := t.TempDir(), t.TempDir()
 	discovered := make(chan struct{}, 1)
+	started := make(chan struct{})
 	spec := commandbridge.Spec{
 		SystemPrompt: true, Commands: []commandbridge.AvailableCommand{{Name: "before", Description: "Before"}},
 		DiscoverCommands: func(ctx context.Context, s commandbridge.CommandDiscoverySession, _ commandbridge.CommandStarter) ([]commandbridge.AvailableCommand, error) {
@@ -32,6 +33,7 @@ func TestV2CommandCatalogAuthAndEvents(t *testing.T) {
 		BuildAuthStatus:   func() (pro.Spec, error) { return pro.Spec{Command: "status"}, nil },
 		ParseAuthStatus:   func(result pro.Result, err error) string { return "authenticated" },
 		BuildPrompt: func(s commandbridge.Session, p runtimeacp.PromptParams) (pro.Spec, error) {
+			close(started)
 			if s.SystemPrompt != "secret instruction" || s.SystemPromptMode != "append" || len(s.AdditionalDirectories) != 1 || s.AdditionalDirectories[0] != extra {
 				t.Errorf("settings lost")
 			}
@@ -88,6 +90,12 @@ func TestV2CommandCatalogAuthAndEvents(t *testing.T) {
 		t.Fatal("missing discovery")
 	}
 	c.Request("p", "session/prompt", map[string]any{"sessionId": result.ID, "prompt": []any{map[string]string{"type": "text", "text": "hi"}}}, time.Second)
+	// A resume without roots deliberately clears them for the next invocation.
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("prompt did not start")
+	}
 	waitV2Idle(t, c, result.ID, cwd)
 	r = c.Request("sync2", "session/resume", map[string]any{"sessionId": result.ID, "cwd": cwd, "replayFrom": map[string]string{"type": "start"}}, time.Second)
 	r[len(r)-1].ResultInto(t, &result)
