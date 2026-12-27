@@ -488,21 +488,18 @@ func hasArg(args []string, want string) bool {
 	return false
 }
 
-func TestExperimentalV2RequiresBuiltInBridge(t *testing.T) {
-	for _, runtime := range []bool{false, true} {
+func TestExperimentalV2CommandAndScaffold(t *testing.T) {
+	for _, command := range []bool{false, true} {
 		var stdout, stderr bytes.Buffer
-		input := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":{\"name\":\"test\",\"version\":\"test\"}}}\n")
+		input := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"test","version":"test"}}}` + "\n")
 		spec := testSpec(input, &stdout, &stderr)
-		args := []string{"--experimental-acp-v2"}
-		if !runtime {
+		if command {
 			spec.Command = &commandbridge.Spec{}
-		} else {
-			args = append(args, "--runtime-binary", "fixture", "--runtime-workdir", t.TempDir())
 		}
-		code := adaptercli.Run(args, spec)
-		if runtime {
+		code := adaptercli.Run([]string{"--experimental-acp-v2"}, spec)
+		if !command {
 			if code == 0 {
-				t.Fatal("v2 runtime bridge unexpectedly accepted")
+				t.Fatal("scaffold cannot advertise v2")
 			}
 			continue
 		}

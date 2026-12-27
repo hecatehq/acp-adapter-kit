@@ -442,12 +442,31 @@ formatting, vet, test, and race jobs. This exercises Darwin ACL removal and
 readback plus Windows DACL, reparse-point, and exact-handle cleanup behavior on
 their native platforms.
 
+### Experimental v2 runtime proxy
+
+Use `--experimental-acp-v2 --runtime-binary /absolute/path/to/peer`
+with `--runtime-workdir /absolute/path/to/workspace` and any required
+`--runtime-arg` values to connect directly to a trusted ACP implementation.
+Enable v2 on that runtime as needed. Its own version, identity, capabilities
+and authentication methods reach the client. A v1 selection stays v1.
+Without the experimental flag, the existing v1 runtime bridge is unchanged.
+
+The runtime starts on the first well-formed initialization attempt, under the
+adapter's environment allowlist. It receives the client's ACP messages,
+including prompt, approval and MCP parameters. Use only a trusted runtime.
+The proxy validates JSON-RPC envelopes and the selected version, limits
+messages to 1 MiB in both directions and keeps request IDs end to end.
+Each side owns its own IDs, including for `$/cancel_request`.
+The two directions stay live after prompt acknowledgment and while idle.
+A broken runtime ends the connection without retrying a prompt or falling
+back to the built-in command. On client EOF, the proxy closes runtime stdin
+and gives it up to two seconds to drain before termination.
+
 ### Experimental command-backed v2 integration
 
 `commandbridge.NewProtocolServer(info, spec)` serves stable v1 and experimental
 v2 through per-connection negotiation. The command CLI opts in with
-`--experimental-acp-v2`; the default remains v1. Runtime-proxy mode does not
-support this flag.
+`--experimental-acp-v2`. The default remains v1.
 
 V2 reuses fixed process runners, provider parsers, prompt resource staging,
 identity verification, redaction, and transcript limits. Provider-native IDs
