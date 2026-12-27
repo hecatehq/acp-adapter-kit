@@ -15,15 +15,14 @@ import (
 const TerminalOutputLimit = 64 * 1024
 
 type terminalSnapshot struct {
-	size          map[string]uint32
-	owner         string
-	id            string
-	command       string
-	cwd           string
-	output        []byte
-	exit          map[string]any
-	cancel        context.CancelFunc
-	userCancelled bool
+	size    map[string]uint32
+	owner   string
+	id      string
+	command string
+	cwd     string
+	output  []byte
+	exit    map[string]any
+	cancel  context.CancelFunc
 }
 
 // StartTerminal announces an agent-owned display stream. cancel must be a
@@ -182,16 +181,6 @@ func (c *sessionConnection) cancelTerminal(_ *acp.MethodContext, raw json.RawMes
 	if terminal == nil || terminal.exit != nil || terminal.cancel == nil {
 		return nil, invalidParams("terminal is unknown, exited, or not cancellable")
 	}
-	terminal.userCancelled = true
 	terminal.cancel()
 	return struct{}{}, nil
-}
-
-func (turn *Turn) terminalCancelledLocked() bool {
-	for _, t := range turn.ownedTerminals {
-		if t.userCancelled {
-			return true
-		}
-	}
-	return false
 }

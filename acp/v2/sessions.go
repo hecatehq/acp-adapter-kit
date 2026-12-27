@@ -26,7 +26,10 @@ type Prompt struct {
 
 // PromptHandler runs foreground work after insertion. It must honor ctx and
 // finish owned work before returning. An empty stop reason means end_turn.
-// The manager owns cancelled and error outcomes.
+// Return "cancelled", nil only when the user stopped this invocation in the
+// underlying runtime. Internal failure and timeout require a non-nil RPC error.
+// The manager handles session cancellation and preserves other accepted inputs
+// after an invocation-scoped user stop.
 type PromptHandler func(context.Context, Prompt, *Turn) (string, *acp.RPCError)
 
 type SessionInfo struct {

@@ -19,15 +19,6 @@ func (tool *toolSnapshot) finishLocked(s *managedSession, status string) {
 	_ = s.sendLocked(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": tool.fields["toolCallId"], "status": status, "capabilities": caps})
 }
 
-func (turn *Turn) toolCancelledLocked() bool {
-	for _, tool := range turn.ownedTools {
-		if tool.userCancelled {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *sessionConnection) cancelTool(_ *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
 	f := decodeObject(raw)
 	id, ok := requiredString(f, "sessionId")
