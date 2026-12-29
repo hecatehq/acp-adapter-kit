@@ -107,7 +107,22 @@ type SessionSettings struct {
 	MCPServers            []MCPServer
 	ConfigOptions         []ConfigOption
 }
+
+// SessionBindings lets a host retain root session identities outside the
+// in-memory replay log. Create must reserve a fresh opaque ID. CanResume
+// must check both the ID and workspace against the host's authority. Forget
+// must be idempotent and prevent later adoption, even for an unloaded session.
+// Operations are serialized by the manager and must not call back into it.
+// No instructions, credentials, history or insertion keys are persisted here.
+type SessionBindings interface {
+	Create(cwd string) (string, error)
+	CanResume(id, cwd string) bool
+	Forget(id string) error
+}
+
 type SessionOptions struct {
+	// Bindings is optional. The default manager only resumes sessions it owns.
+	Bindings SessionBindings
 	// PrivateAttachments omits attachment bodies and ephemeral file paths from
 	// acknowledgments and retained history without changing the execution input.
 	PrivateAttachments bool

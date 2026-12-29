@@ -80,7 +80,7 @@ func (c *sessionConnection) prompt(ctx *acp.MethodContext, raw json.RawMessage) 
 		return nil, requestCancelled()
 	}
 
-	job := Prompt{SessionID: id, Cwd: session.info.Cwd, MessageID: messageID, Content: cloneContent(content), sequence: ctx.Sequence()}
+	job := Prompt{SessionID: id, Restored: session.restored, Cwd: session.info.Cwd, MessageID: messageID, Content: cloneContent(content), sequence: ctx.Sequence()}
 	// Commit the insertion and its key together before echoing or executing work.
 	session.history = append(session.history, historyEntry{message: message})
 	if key != "" {

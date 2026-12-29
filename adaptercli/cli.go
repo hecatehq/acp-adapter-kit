@@ -16,14 +16,17 @@ import (
 )
 
 type Spec struct {
-	Info    acp.AdapterInfo
-	Short   string
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
-	Runtime RuntimeSpec
-	Command *commandbridge.Spec
-	Doctor  *DoctorSpec
+	// NegotiateCommand serves v1 and v2 on the built-in command bridge.
+	// An explicit runtime always requires its own opt-in for proxying.
+	NegotiateCommand bool
+	Info             acp.AdapterInfo
+	Short            string
+	Stdin            io.Reader
+	Stdout           io.Writer
+	Stderr           io.Writer
+	Runtime          RuntimeSpec
+	Command          *commandbridge.Spec
+	Doctor           *DoctorSpec
 }
 
 type RuntimeSpec struct {
@@ -68,7 +71,8 @@ func NewRootCommand(spec Spec) *cobra.Command {
 			if len(args) != 0 {
 				return fmt.Errorf("unknown argument: %s", args[0])
 			}
-			if experimentalV2 && runtimeBinary == "" {
+			negotiate := experimentalV2 || (spec.NegotiateCommand && !cmd.Flags().Changed("experimental-acp-v2"))
+			if negotiate && runtimeBinary == "" {
 				if spec.Command == nil {
 					return fmt.Errorf("experimental ACP v2 requires a command bridge or an explicit ACP runtime")
 				}
@@ -118,7 +122,7 @@ func NewRootCommand(spec Spec) *cobra.Command {
 	cmd.SetIn(spec.Stdin)
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
-	cmd.Flags().BoolVar(&experimentalV2, "experimental-acp-v2", false, "Enable experimental ACP v2 negotiation for the command bridge or an explicit ACP runtime")
+	cmd.Flags().BoolVar(&experimentalV2, "experimental-acp-v2", false, "Negotiate ACP v2 (false forces v1 for native commands, true enables proxying to an explicit ACP runtime)")
 	cmd.Flags().StringVar(&runtimeBinary, "runtime-binary", "", "runtime executable to launch instead of scaffold handlers")
 	cmd.Flags().StringVar(&runtimeWorkDir, "runtime-workdir", "", "absolute working directory for the runtime process")
 	cmd.Flags().StringArrayVar(&runtimeArgs, "runtime-arg", nil, "argument to pass to the runtime process; repeat to pass multiple arguments")

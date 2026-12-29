@@ -224,7 +224,7 @@ func TestPromptCompletionAndReplaySnapshots(t *testing.T) {
 	sessionRequest(t, client, "close", "session/close", map[string]any{"sessionId": id})
 	replay := sessionRequest(t, client, "resume", "session/resume", map[string]any{"sessionId": id, "cwd": cwd, "replayFrom": map[string]any{"type": "start"}})
 	observed := updates(t, replay)
-	if len(observed) != 4 {
+	if len(observed) != 5 {
 		t.Fatalf("replay updates = %#v", observed)
 	}
 	if observed[0].Update.Kind != "user_message" || observed[0].Update.MessageID != userID {
@@ -233,11 +233,11 @@ func TestPromptCompletionAndReplaySnapshots(t *testing.T) {
 	if observed[1].Update.Kind != "agent_message" || !strings.Contains(string(observed[1].Update.Content), "onetwo") {
 		t.Fatalf("agent snapshot = %#v", observed[1])
 	}
-	if observed[2].Update.Kind != "replay_complete" || observed[3].Update.Kind != "state_update" || observed[3].Update.State != "idle" {
+	if observed[2].Update.Kind != "replay_complete" || observed[3].Update.Kind != "session_info_update" || observed[4].Update.Kind != "state_update" || observed[4].Update.State != "idle" {
 		t.Fatal("replay/current-state order is wrong")
 	}
 	noReplay := sessionRequest(t, client, "resume-again", "session/resume", map[string]any{"sessionId": id, "cwd": cwd})
-	if got := updates(t, noReplay); len(got) != 1 || got[0].Update.Kind != "state_update" {
+	if got := updates(t, noReplay); len(got) != 2 || got[0].Update.Kind != "session_info_update" || got[1].Update.Kind != "state_update" {
 		t.Fatalf("unrequested history = %#v", got)
 	}
 }
@@ -588,7 +588,7 @@ func TestDisconnectDrainsForegroundWorkAndAllowsResume(t *testing.T) {
 	client := sessionClient(t, manager)
 	replies := sessionRequest(t, client, "resume", "session/resume", map[string]any{"sessionId": id, "cwd": cwd})
 	observed := updates(t, replies)
-	if len(observed) != 1 || observed[0].Update.StopReason != "cancelled" {
+	if len(observed) != 2 || observed[0].Update.Kind != "session_info_update" || observed[1].Update.StopReason != "cancelled" {
 		t.Fatalf("resumed activity = %#v", observed)
 	}
 }

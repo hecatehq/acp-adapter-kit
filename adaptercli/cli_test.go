@@ -516,3 +516,38 @@ func TestExperimentalV2CommandAndScaffold(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeNegotiationPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		automatic     bool
+		args          []string
+		request, want int
+	}{
+		{"existing command keeps v1", false, nil, 2, 1},
+		{"automatic v1", true, nil, 1, 1},
+		{"automatic v2", true, nil, 2, 2},
+		{"future version", true, nil, 3, 2},
+		{"explicit v1", true, []string{"--experimental-acp-v2=false"}, 2, 1},
+		{"explicit v2", false, []string{"--experimental-acp-v2"}, 2, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":%d,"info":{"name":"editor","version":"1"}}}`+"\n", test.request))
+			var stdout, stderr bytes.Buffer
+			spec := testSpec(input, &stdout, &stderr)
+			spec.Command = &commandbridge.Spec{}
+			spec.NegotiateCommand = test.automatic
+			if code := adaptercli.Run(test.args, spec); code != 0 {
+				t.Fatalf("exit %d: %s", code, stderr.String())
+			}
+			var reply struct {
+				Result struct {
+					ProtocolVersion int `json:"protocolVersion"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(stdout.Bytes(), &reply) != nil || reply.Result.ProtocolVersion != test.want {
+				t.Fatalf("reply = %s", stdout.String())
+			}
+		})
+	}
+}

@@ -16,6 +16,8 @@ import (
 
 // Prompt is an inserted submission. Content belongs to this invocation.
 type Prompt struct {
+	// Restored means the host adopted a binding from a previous manager.
+	Restored  bool
 	SessionID string
 	Cwd       string
 	MessageID string
@@ -116,6 +118,7 @@ type sessionConnection struct {
 }
 
 type managedSession struct {
+	restored    bool
 	parent      *managedSession
 	children    []*managedSession
 	usage       map[string]any
@@ -286,6 +289,42 @@ func (session *managedSession) finishCloseLocked() {
 	close(session.closeDone)
 }
 
+func (m *SessionManager) rootSession(cwd string, settings SessionSettings) *managedSession {
+	return &managedSession{
+		mu: new(sync.Mutex), settings: settings, commands: m.options.Commands,
+		info: SessionInfo{Cwd: filepath.Clean(cwd), UpdatedAt: time.Now().UTC(), AdditionalDirectories: settings.AdditionalDirectories},
+		keys: map[string]string{}, state: idleState("", nil),
+	}
+}
+
+func validBindingID(id string) bool {
+	return id != "" && len(id) <= 1024 && strings.TrimSpace(id) == id && !strings.ContainsRune(id, 0)
+}
+
+func bindingFailure() *acp.RPCError {
+	return &acp.RPCError{Code: -32603, Message: "Session binding unavailable"}
+}
+
+// The candidate is private and locked. Validate settings before publishing
+// it, then check host authority under the same lock used for deletion.
+func (c *sessionConnection) restoreLocked(session *managedSession) *acp.RPCError {
+	m := c.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := session.info.SessionID
+	if m.sessions[id] != nil {
+		return invalidParams("session is active on another connection")
+	}
+	if !m.options.Bindings.CanResume(id, session.info.Cwd) {
+		return unknownSession(id)
+	}
+	if !c.attachLocked(session) {
+		return requestCancelled()
+	}
+	m.sessions[id] = session
+	return nil
+}
+
 func (c *sessionConnection) newSession(ctx *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
 	fields, rpcErr := sessionSetupFields(raw)
 	if rpcErr != nil {
@@ -299,25 +338,30 @@ func (c *sessionConnection) newSession(ctx *acp.MethodContext, raw json.RawMessa
 	if setupErr != nil {
 		return nil, setupErr
 	}
-	session := &managedSession{
-		mu:       new(sync.Mutex),
-		settings: settings,
-		commands: c.manager.options.Commands,
-		info:     SessionInfo{Cwd: filepath.Clean(cwd), UpdatedAt: time.Now().UTC(), AdditionalDirectories: settings.AdditionalDirectories},
-		keys:     map[string]string{},
-		state:    idleState("", nil),
-	}
+	session := c.manager.rootSession(cwd, settings)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	c.manager.mu.Lock()
 	defer c.manager.mu.Unlock()
-	for {
-		session.info.SessionID = newMessageID()
-		if c.manager.sessions[session.info.SessionID] == nil {
-			break
+	bindings := c.manager.options.Bindings
+	if bindings != nil {
+		id, err := bindings.Create(session.info.Cwd)
+		if err != nil || !validBindingID(id) || c.manager.sessions[id] != nil {
+			return nil, bindingFailure()
+		}
+		session.info.SessionID = id
+	} else {
+		for {
+			session.info.SessionID = newMessageID()
+			if c.manager.sessions[session.info.SessionID] == nil {
+				break
+			}
 		}
 	}
 	if !c.attachLocked(session) {
+		if bindings != nil {
+			_ = bindings.Forget(session.info.SessionID)
+		}
 		return nil, requestCancelled()
 	}
 	c.manager.sessions[session.info.SessionID] = session
@@ -395,16 +439,22 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 		}
 		replay = true
 	}
-	session := c.manager.lookup(id)
-	if session == nil {
-		return nil, unknownSession(id)
-	}
 	if ctx.Context().Err() != nil || !c.bind(ctx) {
 		return nil, requestCancelled()
 	}
+	cwd, _ := requiredString(fields, "cwd")
+	session := c.manager.lookup(id)
+	restoring := session == nil
+	if restoring {
+		if c.manager.options.Bindings == nil || !validBindingID(id) {
+			return nil, unknownSession(id)
+		}
+		session = c.manager.rootSession(cwd, SessionSettings{ConfigOptions: c.manager.options.ConfigOptions})
+		session.info.SessionID = id
+		session.restored = true
+	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	cwd, _ := requiredString(fields, "cwd")
 	if session.parent != nil {
 		return nil, childRestricted()
 	}
@@ -424,7 +474,11 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 	if setupErr != nil {
 		return nil, setupErr
 	}
-	if session.owner == nil && !c.attachLocked(session) {
+	if restoring {
+		if err := c.restoreLocked(session); err != nil {
+			return nil, err
+		}
+	} else if session.owner == nil && !c.attachLocked(session) {
 		return nil, requestCancelled()
 	}
 	session.settings = settings
@@ -440,10 +494,13 @@ func (c *sessionConnection) resumeSession(ctx *acp.MethodContext, raw json.RawMe
 			return nil, syncFailure()
 		}
 	}
+	// Synchronize current metadata after history even for untitled sessions.
+	info := map[string]any{"sessionUpdate": "session_info_update", "updatedAt": session.info.UpdatedAt}
 	if session.info.Title != "" {
-		if err := session.sendLocked(map[string]any{"sessionUpdate": "session_info_update", "title": session.info.Title, "updatedAt": session.info.UpdatedAt}); err != nil {
-			return nil, syncFailure()
-		}
+		info["title"] = session.info.Title
+	}
+	if err := session.sendLocked(info); err != nil {
+		return nil, syncFailure()
 	}
 	if session.usage != nil {
 		if err := session.sendLocked(session.usage); err != nil {

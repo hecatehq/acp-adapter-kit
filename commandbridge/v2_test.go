@@ -243,3 +243,59 @@ func TestV2ProviderTerminalCancelReportsCancelled(t *testing.T) {
 		t.Fatal("wrapper not cancelled")
 	}
 }
+
+type providerBindings struct {
+	id, cwd string
+}
+
+func (s *providerBindings) Create(cwd string) (string, error) { s.cwd = cwd; return s.id, nil }
+func (s *providerBindings) CanResume(id, cwd string) bool     { return s.id == id && s.cwd == cwd }
+func (s *providerBindings) Forget(string) error               { s.cwd = ""; return nil }
+
+func TestV2ProviderBindingsCarryNativeIdentityAcrossServers(t *testing.T) {
+	bindings := &providerBindings{id: "durable"}
+	cwd := t.TempDir()
+	calls := make(chan commandbridge.Session, 2)
+	spec := commandbridge.Spec{
+		V2Bindings:        bindings,
+		NewID:             func() string { return "ephemeral" },
+		IncludeTranscript: true,
+		BuildPrompt: func(s commandbridge.Session, params runtimeacp.PromptParams) (adapterprocess.Spec, error) {
+			calls <- s
+			if text, err := commandbridge.RequirePromptText(params); err != nil || text != "hello" {
+				t.Errorf("unexpected prompt %q: %v", text, err)
+			}
+			return adapterprocess.Spec{Command: "fixture", Dir: s.CWD}, nil
+		},
+		Runner: commandbridge.RunnerFunc(func(context.Context, adapterprocess.Spec) (adapterprocess.Result, error) {
+			return adapterprocess.Result{Stdout: []byte("answer")}, nil
+		}),
+	}
+	for i, method := range []string{"session/new", "session/resume"} {
+		c := acptest.NewLiveClient(t, commandbridge.NewProtocolServer(acp.AdapterInfo{Name: "fixture", Version: "test"}, spec))
+		c.Request("init", "initialize", map[string]any{"protocolVersion": 2, "info": map[string]string{"name": "client", "version": "test"}}, time.Second)
+		args := map[string]any{"cwd": cwd}
+		if i > 0 {
+			args["sessionId"] = bindings.id
+		}
+		r := c.Request("open", method, args, time.Second)
+		var opened struct {
+			ID string `json:"sessionId"`
+		}
+		r[len(r)-1].ResultInto(t, &opened)
+		if i == 0 && opened.ID != bindings.id {
+			t.Fatalf("new id = %q", opened.ID)
+		}
+		c.Request("prompt", "session/prompt", map[string]any{"sessionId": bindings.id, "prompt": []any{map[string]string{"type": "text", "text": "hello"}}}, time.Second)
+		waitV2Idle(t, c, bindings.id, cwd)
+		select {
+		case s := <-calls:
+			if s.ID != bindings.id || s.CWD != cwd || s.Adopted != (i > 0) || s.PromptCount != 0 {
+				t.Fatalf("wrong provider identity: %+v", s)
+			}
+		default:
+			t.Fatal("provider was not called")
+		}
+		c.Request("close", "session/close", map[string]string{"sessionId": bindings.id}, time.Second)
+	}
+}

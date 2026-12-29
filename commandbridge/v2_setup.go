@@ -19,6 +19,7 @@ func commandsV2(commands []AvailableCommand) []v2.Command {
 func (b *Bridge) sessionOptionsV2(info acp.AdapterInfo, config []v2.ConfigOption) v2.SessionOptions {
 	capabilities := info.Capabilities
 	opts := v2.SessionOptions{
+		Bindings: b.spec.V2Bindings,
 		MCPStdio: true, MCPHTTP: capabilities.MCPHTTP, ConfigOptions: config,
 		PrivateAttachments: true, Image: capabilities.Images, Audio: capabilities.Audio, EmbeddedContext: capabilities.EmbeddedContext,
 		AdditionalDirectories: capabilities.AdditionalDirectories,

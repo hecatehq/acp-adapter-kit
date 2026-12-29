@@ -320,6 +320,16 @@ foreground work, drains listed background work on the owning connection,
 and removes the whole tree from in-memory history. An optional OnDelete
 callback releases the host mapping. The host still owns any external records.
 
+A host with durable native IDs can implement `v2.SessionBindings` and set
+`SessionOptions.Bindings`. Reserve a unique ID on creation, verify the ID and
+cleaned absolute workspace on resume, and forget the binding on deletion.
+These callbacks run under the manager lock. Keep them short and do not call
+back into the manager. A failed deletion leaves the active session intact.
+Only the root identity survives restart. A restored session starts with fresh
+settings and no retained updates, insertion keys, or credentials. Clients must
+supply their desired settings and must not automatically retry uncertain work.
+A resume sends current metadata even when the session has no title.
+
 A successful prompt response reports insertion with a stable `messageId`.
 Foreground completion is a separate idle `state_update`. Foreground processing of inserted inputs is sequential. Insertion keys are private,
 session-scoped, and retained with their messages. Retries return the original
@@ -444,6 +454,18 @@ go vet ./...
 go test -race ./...
 ```
 
+The Linux job runs the pinned [upstream ACP compatibility suite](https://github.com/agentclientprotocol/acp-tck)
+against the real stdio router and command bridge with an in-memory runner.
+It checks the v2 verdict and fails on individual failures, including advisory
+ones. Optional cases may be skipped. To reproduce the run with uv installed:
+
+```sh
+TMPDIR="$(mktemp -d)"
+go build -o "$TMPDIR/tck-agent" ./testdata/tckagent
+uvx --from git+https://github.com/agentclientprotocol/acp-tck@9ac481c8f418471fe53cc3305990cba219f8345c acp-tck \
+  --protocol-version 2 -- "$TMPDIR/tck-agent"
+```
+
 The Linux job also checks a synthetic session against the
 [beta.9 JSON Schema](https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd/schema/v2/schema.json).
 It exercises every entry in the published method table and every named session
@@ -483,12 +505,19 @@ and gives it up to two seconds to drain before termination.
 ### Experimental command-backed v2 integration
 
 `commandbridge.NewProtocolServer(info, spec)` serves stable v1 and experimental
-v2 through per-connection negotiation. The command CLI opts in with
-`--experimental-acp-v2`. The default remains v1.
+v2 through per-connection negotiation. A native command CLI can set
+`adaptercli.Spec.NegotiateCommand` to enable this by default. Existing
+embedders keep their v1 behavior until they opt in. An explicit
+`--experimental-acp-v2=false` forces the v1 command bridge. The default
+for a separately configured runtime remains the v1 bridge.
 
 V2 reuses fixed process runners, provider parsers, prompt resource staging,
 identity verification, redaction, and transcript limits. Provider-native IDs
-come from the spec's ID factory and remain distinct from opaque ACP IDs.
+normally come from the spec's ID factory and remain distinct from ACP IDs.
+Setting `commandbridge.Spec.V2Bindings` exposes the provider's durable ID as
+the ACP ID. Restored commands receive `Session.Adopted` before their first
+launch. A classified command failure reports only its kind with the idle
+error, without retrying an accepted prompt.
 Tool IDs are scoped to each insertion. Provider permission choices are limited
 to one operation because stream events do not define a remembered scope.
 Permission rejection stops the stream;
@@ -500,8 +529,8 @@ catalogs, discovery, login, logout, optional status probes, and parser events
 for usage, thought and plan updates. The wrapper tool and its terminal stop
 the same invocation. Only the wrapper advertises a tool stop because the
 runner cannot stop an individual nested provider operation. The bridge
-does not invent background activity, child sessions or durable adoption of
-native IDs after a restart. Execution defaults remain in the adapter.
+does not invent background activity or child sessions. Native identity
+validation and execution defaults remain in the adapter.
 
 The experimental command path advertises stdio MCP (absolute executables),
 HTTP MCP when the adapter supports it, and session options. New/resume responses

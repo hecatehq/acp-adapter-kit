@@ -15,7 +15,7 @@ import (
 )
 
 // NewProtocolServer routes each connection to v1 or experimental v2. V1 keeps
-// its own command bridge; v2 shares a manager for in-process resume.
+// its own command bridge. V2 shares a manager across connections.
 func NewProtocolServer(info acp.AdapterInfo, spec Spec) *acp.Server {
 	bridge := New(spec)
 	config := []v2.ConfigOption{}
@@ -56,18 +56,22 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 	b.mu.Lock()
 	state := b.sessions[prompt.SessionID]
 	if state == nil {
-		nativeID, err := b.newID()
-		if err != nil {
-			b.mu.Unlock()
-			return "", &acp.RPCError{Code: -32603, Message: "Native session ID generation failed"}
-		}
-		for _, existing := range b.sessions {
-			if existing.ID == nativeID {
+		nativeID := prompt.SessionID
+		if b.spec.V2Bindings == nil {
+			id, err := b.newID()
+			if err != nil {
 				b.mu.Unlock()
-				return "", &acp.RPCError{Code: -32603, Message: "Native session ID is already in use"}
+				return "", &acp.RPCError{Code: -32603, Message: "Native session ID generation failed"}
+			}
+			nativeID = id
+			for _, existing := range b.sessions {
+				if existing.ID == nativeID {
+					b.mu.Unlock()
+					return "", &acp.RPCError{Code: -32603, Message: "Native session ID is already in use"}
+				}
 			}
 		}
-		state = &sessionState{Session: Session{ID: nativeID, CWD: prompt.Cwd, Config: defaultConfig(b.spec.Options)}}
+		state = &sessionState{Session: Session{ID: nativeID, Adopted: prompt.Restored, CWD: prompt.Cwd, Config: defaultConfig(b.spec.Options)}}
 		b.sessions[prompt.SessionID] = state
 	}
 	snapshot := *state
@@ -235,7 +239,13 @@ func (b *Bridge) runV2Prompt(ctx context.Context, prompt v2.Prompt, turn *v2.Tur
 		if b.authRequired(result, err) {
 			return "", authRequired(nil)
 		}
-		return "", &acp.RPCError{Code: -32603, Message: "Prompt command failed"}
+		// V2 has already acknowledged insertion. Report the classification for
+		// diagnostics only, without retrying or retaining raw process output.
+		failure := &acp.RPCError{Code: -32603, Message: "Prompt command failed"}
+		if kind := b.classifyPromptFailure(snapshot.Session, command, result, err); kind != "" {
+			failure.Data = map[string]string{"errorKind": kind}
+		}
+		return "", failure
 	}
 	if stage != nil {
 		if err := stage.cleanup(); err != nil {
