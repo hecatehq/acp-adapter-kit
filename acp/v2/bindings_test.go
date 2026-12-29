@@ -97,6 +97,8 @@ func TestBindingErrorsAndDuplicateIDs(t *testing.T) {
 	expectRPC(t, c, "session/new", args, -32603)
 	ids.fail = false
 	expectRPC(t, c, "session/new", args, -32603)
+	ids.id = "bad\xff"
+	expectRPC(t, c, "session/new", args, -32603)
 	ids.id = "bound"
 	if newSession(t, c, cwd) != "bound" {
 		t.Fatal("wrong native id")

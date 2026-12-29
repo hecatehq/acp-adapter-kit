@@ -34,15 +34,33 @@ func TestAuthenticationNegotiationAndStatus(t *testing.T) {
 		t.Fatalf("missing auth %+v", reply)
 	}
 	expectRPC(t, c, "auth/login", map[string]any{"methodId": "unknown"}, -32602)
+	checkSnapshot := func(raw json.RawMessage, want string) {
+		t.Helper()
+		var status struct {
+			State    string
+			Accounts []struct {
+				Label  string
+				Active bool
+			}
+		}
+		if json.Unmarshal(raw, &status) != nil || status.State != want {
+			t.Fatalf("unexpected status %s", raw)
+		}
+		if want == "authenticated" {
+			if len(status.Accounts) != 1 || !status.Accounts[0].Active || status.Accounts[0].Label != "Default credential" {
+				t.Fatalf("missing active credential %s", raw)
+			}
+		} else if status.Accounts != nil {
+			t.Fatalf("unexpected accounts %s", raw)
+		}
+	}
 	check := func(replies []acptest.Response, want string) {
 		t.Helper()
 		if len(replies) != 2 || replies[0].Method != "auth/status_update" {
 			t.Fatalf("missing update %v", replies)
 		}
-		var status struct{ State string }
-		if json.Unmarshal(replies[0].Params, &status) != nil || status.State != want {
-			t.Fatal(status)
-		}
+		checkSnapshot(replies[0].Params, want)
+		checkSnapshot(sessionRequest(t, c, "status", "auth/status", map[string]any{})[0].Result, want)
 	}
 	sessionRequest(t, c, "s", "auth/status", map[string]any{})
 	check(sessionRequest(t, c, "in", "auth/login", map[string]any{"methodId": "agent-login"}), "authenticated")

@@ -21,6 +21,8 @@ func main() {
 			ID: "model", Name: "Model", Category: "model", DefaultValue: "one",
 			Options: []commandbridge.SelectValue{{Value: "one", Name: "One"}, {Value: "two", Name: "Two"}},
 		}},
+		BuildAuthStatus: func() (process.Spec, error) { return process.Spec{Command: "status"}, nil },
+		ParseAuthStatus: func(process.Result, error) string { return "authenticated" },
 		BuildPrompt: func(s commandbridge.Session, _ runtimeacp.PromptParams) (process.Spec, error) {
 			return process.Spec{Command: "fixture", Dir: s.CWD}, nil
 		},

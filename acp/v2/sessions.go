@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hecatehq/acp-adapter-kit/acp"
 )
@@ -298,7 +299,7 @@ func (m *SessionManager) rootSession(cwd string, settings SessionSettings) *mana
 }
 
 func validBindingID(id string) bool {
-	return id != "" && len(id) <= 1024 && strings.TrimSpace(id) == id && !strings.ContainsRune(id, 0)
+	return id != "" && len(id) <= 1024 && utf8.ValidString(id) && strings.TrimSpace(id) == id && !strings.ContainsRune(id, 0)
 }
 
 func bindingFailure() *acp.RPCError {

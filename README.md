@@ -324,7 +324,8 @@ A host with durable native IDs can implement `v2.SessionBindings` and set
 `SessionOptions.Bindings`. Reserve a unique ID on creation, verify the ID and
 cleaned absolute workspace on resume, and forget the binding on deletion.
 These callbacks run under the manager lock. Keep them short and do not call
-back into the manager. A failed deletion leaves the active session intact.
+back into the manager. A failed deletion leaves the session attached,
+although a running turn may already have received cancellation.
 Only the root identity survives restart. A restored session starts with fresh
 settings and no retained updates, insertion keys, or credentials. Clients must
 supply their desired settings and must not automatically retry uncertain work.
@@ -433,7 +434,9 @@ cannot prompt, reattach, rename or delete children independently.
 Configure Authentication with paired agent login and logout callbacks and
 optional coarse status reporting. Failed login and cancelled login have
 distinct protocol errors. The bridge never returns the login command's
-output or account details. Status changes replace the previous snapshot.
+output or personal account details. Authenticated snapshots report one active
+credential with the fixed label `Default credential`. Status changes replace
+the previous snapshot.
 
 Turn.Elicit and LoginWithInteraction gate form and URL requests on the
 receiving client's explicit mode support. Forms are for non-sensitive fields.
