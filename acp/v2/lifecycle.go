@@ -157,10 +157,19 @@ func (c *sessionConnection) deleteSession(ctx *acp.MethodContext, raw json.RawMe
 		return nil, e
 	}
 	m := c.manager
-	s := m.lookup(id)
+	if ctx.Context().Err() != nil {
+		return nil, requestCancelled()
+	}
+	m.mu.Lock()
+	s := m.sessions[id]
 	if s == nil {
+		defer m.mu.Unlock()
+		if b := m.options.Bindings; b != nil && validBindingID(id) && b.Forget(id) != nil {
+			return nil, bindingFailure()
+		}
 		return struct{}{}, nil
 	}
+	m.mu.Unlock()
 	if s.parent != nil {
 		return nil, childRestricted()
 	}
@@ -174,6 +183,17 @@ func (c *sessionConnection) deleteSession(ctx *acp.MethodContext, raw json.RawMe
 	if ctx.Context().Err() != nil {
 		s.mu.Unlock()
 		return nil, requestCancelled()
+	}
+	// Do not acknowledge deletion or detach an active session when the host
+	// cannot forget its binding. A failed operation can be safely retried.
+	if b := m.options.Bindings; b != nil {
+		m.mu.Lock()
+		err := b.Forget(id)
+		m.mu.Unlock()
+		if err != nil {
+			s.mu.Unlock()
+			return nil, bindingFailure()
+		}
 	}
 	// Commit to draining even if the caller disconnects during cleanup. No
 	// concurrent resume may attach between the old owner's close and removal.

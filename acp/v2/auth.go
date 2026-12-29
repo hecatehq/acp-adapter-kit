@@ -62,6 +62,16 @@ func (c *sessionConnection) currentAuth(ctx context.Context) string {
 	return "unknown"
 }
 
+// The status callback knows only whether the default credential is active.
+// A fixed display label keeps provider identity and diagnostics off the wire.
+func authSnapshot(state string) map[string]any {
+	snapshot := map[string]any{"state": state}
+	if state == "authenticated" {
+		snapshot["accounts"] = []map[string]any{{"label": "Default credential", "active": true}}
+	}
+	return snapshot
+}
+
 func (c *sessionConnection) status(ctx *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
 	if _, e := requestFields(raw, true); e != nil {
 		return nil, e
@@ -71,7 +81,7 @@ func (c *sessionConnection) status(ctx *acp.MethodContext, raw json.RawMessage) 
 		return nil, requestCancelled()
 	}
 	c.authState = state
-	return map[string]string{"state": state}, nil
+	return authSnapshot(state), nil
 }
 
 func (c *sessionConnection) login(ctx *acp.MethodContext, raw json.RawMessage) (any, *acp.RPCError) {
@@ -118,7 +128,7 @@ func (c *sessionConnection) authResult(ctx *acp.MethodContext, err error, login 
 		state := c.currentAuth(ctx.Context())
 		if state != c.authState && ctx.Context().Err() == nil {
 			c.authState = state
-			_ = ctx.Notify("auth/status_update", map[string]string{"state": state})
+			_ = ctx.Notify("auth/status_update", authSnapshot(state))
 		}
 	}
 	ctx.AfterResponse(c.refreshCommands)

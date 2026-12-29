@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hecatehq/acp-adapter-kit/acp"
+	v2 "github.com/hecatehq/acp-adapter-kit/acp/v2"
 	adapterprocess "github.com/hecatehq/acp-adapter-kit/process"
 	"github.com/hecatehq/acp-adapter-kit/runtimeacp"
 )
@@ -112,6 +113,9 @@ const (
 type PromptFailureClassifier func(Session, adapterprocess.Spec, adapterprocess.Result, error) PromptFailureKind
 
 type Spec struct {
+	// V2Bindings opts into provider-native session IDs on the v2 wire.
+	// Without it, opaque ACP IDs and native IDs stay distinct and process-local.
+	V2Bindings v2.SessionBindings
 	// Enable only when BuildPrompt can honor these at system precedence.
 	SystemPrompt, SystemPromptOverride bool
 	// Status probes are optional fixed-argv commands. The parser must distinguish

@@ -117,9 +117,23 @@ func TestV2CommandCatalogAuthAndEvents(t *testing.T) {
 }
 
 func TestV2ProviderFailureIsNotAnAuthChallenge(t *testing.T) {
+	t.Run("unclassified", func(t *testing.T) { testV2ProviderFailure(t, false) })
+	t.Run("missing session", func(t *testing.T) { testV2ProviderFailure(t, true) })
+}
+
+func testV2ProviderFailure(t *testing.T, classified bool) {
+	calls := 0
 	spec := commandbridge.Spec{BuildPrompt: func(s commandbridge.Session, p runtimeacp.PromptParams) (pro.Spec, error) {
 		return pro.Spec{Command: "agent", Dir: s.CWD}, nil
-	}, Runner: commandbridge.RunnerFunc(func(context.Context, pro.Spec) (pro.Result, error) { return pro.Result{}, errors.New("private") })}
+	}, Runner: commandbridge.RunnerFunc(func(context.Context, pro.Spec) (pro.Result, error) {
+		calls++
+		if classified {
+			return pro.Result{Stderr: []byte("private")}, &pro.ExitError{Code: 1}
+		}
+		return pro.Result{}, errors.New("private")
+	}), ClassifyPromptFailure: func(commandbridge.Session, pro.Spec, pro.Result, error) commandbridge.PromptFailureKind {
+		return commandbridge.PromptFailureNativeSessionMissing
+	}}
 	c := acptest.NewLiveClient(t, commandbridge.NewProtocolServer(acp.AdapterInfo{Name: "agent", Version: "test"}, spec))
 	c.Request("init", "initialize", map[string]any{"protocolVersion": 2, "info": map[string]string{"name": "client", "version": "dev"}}, time.Second)
 	cwd := t.TempDir()
@@ -134,7 +148,7 @@ func TestV2ProviderFailureIsNotAnAuthChallenge(t *testing.T) {
 		for _, u := range r {
 			var p struct{ Update struct{ Error *acp.RPCError } }
 			if json.Unmarshal(u.Params, &p) == nil && p.Update.Error != nil {
-				if p.Update.Error.Code == -32000 || strings.Contains(p.Update.Error.Message, "private") {
+				if calls != 1 || p.Update.Error.Code != -32603 || strings.Contains(string(u.Params), "private") || strings.Contains(string(u.Params), "native_session_missing") != classified {
 					t.Fatal(p.Update.Error)
 				}
 				return
